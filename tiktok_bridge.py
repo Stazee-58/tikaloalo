@@ -40,6 +40,7 @@ except Exception:
 DEFAULT_HTTP_PORT = 11438
 DISCOVERY_PORT = 11439
 DISCOVERY_MAGIC = b"M5_TIKTOK_DISCOVER"
+BUILD_TAG = "v5.0-TIKTOK-YOUTUBE-DORAEMON"
 DEFAULT_SYNC_KEY = "m5yt-d2acfa82e501296e"
 SYNC_KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote_sync.key")
 NTFY_BASE = "https://ntfy.sh"
@@ -908,6 +909,642 @@ class FeedManager:
 
 FEED = FeedManager()
 
+# =============================================================================
+# YouTube / Doraemon Vietnamese Cartoon Engine (Datacenter-Safe Dual Source)
+# =============================================================================
+YT_TOPICS = [
+    (
+        "doraemon",
+        "Doraemon Hoạt Hình",
+        ["doremon tap", "doremon tieng viet", "phim hoat hinh doremon"],
+        ("doraemon", "doremon", "đôrêmon", "đô rê mon", "nobita"),
+        ["hoạt hình doraemon tiếng việt", "doremon lồng tiếng"],
+        False,
+    ),
+    (
+        "doraemon_movie",
+        "Doraemon Phim Dài",
+        ["doremon tap dai", "phim dai doremon", "doremon dac biet", "doremon tap"],
+        ("doraemon", "doremon", "đôrêmon", "đô rê mon", "nobita"),
+        ["doraemon movie tiếng việt", "phim dài doraemon lồng tiếng"],
+        True,
+    ),
+    (
+        "conan",
+        "Thám Tử Conan",
+        ["tham tu lung danh conan", "conan tieng viet", "hoat hinh conan"],
+        ("conan",),
+        ["thám tử lừng danh conan tiếng việt"],
+        False,
+    ),
+    (
+        "shin",
+        "Shin Cậu Bé Bút Chì",
+        ["shin cau be but chi", "cu shin tieng viet"],
+        ("shin", "bút chì", "but chi"),
+        ["shin cậu bé bút chì tiếng việt"],
+        False,
+    ),
+    (
+        "hoathinh",
+        "Hoạt Hình Vui",
+        ["larva hoat hinh", "tom and jerry", "oggy hoat hinh", "upin ipin tieng viet"],
+        ("larva", "tom", "jerry", "oggy", "upin", "ipin", "hoạt hình", "hoat hinh", "doremon"),
+        ["hoạt hình vui nhộn tiếng việt"],
+        False,
+    ),
+    (
+        "hai_yt",
+        "Hài • Giải Trí VN",
+        ["hai tran thanh", "hai truong giang", "hai hoai linh"],
+        ("hài", "hai", "trấn thành", "trường giang", "hoài linh"),
+        ["hài kịch việt nam hay nhất"],
+        False,
+    ),
+    (
+        "nhac_yt",
+        "MV Nhạc Việt",
+        ["vpop mv", "nhac tre remix", "son tung mtp"],
+        ("mv", "nhạc", "nhac", "remix", "sơn tùng", "official", "vpop"),
+        ["mv nhạc trẻ việt nam hot"],
+        False,
+    ),
+]
+YT_TOPIC_MAP = {row[0]: row for row in YT_TOPICS}
+
+# Danh sach du phong cac tap Doraemon tieng Viet da xac thuc tren Dailymotion
+DORAEMON_EMERGENCY_SEED = [
+    ("x4un5xx", "Tập 24 - Doremon", 1432, "Doraemon VN"),
+    ("x4un1gh", "Tập 20 - Doremon", 1299, "Doraemon VN"),
+    ("x4u8rjb", "Tập 8 - Doremon", 1443, "Doraemon VN"),
+    ("x355c18", "Doremon tiếng việt đặc biệt Đội Quân Đôrêmon", 379, "Doraemon VN"),
+    ("x3x6f9l", "Phim hoạt hình Doremon Tiếng Việt Tập 127 [Full]", 540, "Doraemon VN"),
+]
+
+
+class YouTubeFeedManager:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.api_lock = threading.Lock()
+        self.topic = "doraemon"
+        self.topic_pools: dict[str, list[dict]] = {}
+        self.topic_ts: dict[str, float] = {}
+        self.topic_pages: dict[str, int] = {}
+        self.custom_items: list[dict] = []
+        self.items: list[dict] = []
+        self.dead_ids: set[str] = set()
+        self._media_cache: dict[tuple[str, bool], tuple[str, str, float]] = {}
+        self.remote_seq = 0
+        self.remote_cmd = ""
+        self.remote_idx = 0
+        self.last_m5_ts = 0.0
+        self.latest_frame_jpg = b""
+        self.latest_frame_ts = 0.0
+        self.now_playing = {
+            "active": False,
+            "author": "",
+            "title": "",
+            "mode": "16:9",
+            "kb": 0.0,
+            "fps": 15,
+            "prog": 0,
+            "ts": 0.0,
+        }
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        })
+
+    def _seed_doraemon_items(self) -> list[dict]:
+        out = []
+        for dm_id, title, dur, ch in DORAEMON_EMERGENCY_SEED:
+            if dm_id in self.dead_ids:
+                continue
+            out.append({
+                "id": f"dm_{dm_id}",
+                "video_id": dm_id,
+                "src": "dm",
+                "region": "VN",
+                "author": ch,
+                "title": compact_text(title, 88),
+                "likes": 12500,
+                "comments": 480,
+                "dur": int(dur),
+                "page_url": f"https://www.dailymotion.com/video/{dm_id}",
+            })
+        return out
+
+    def _search_dailymotion(self, queries: list[str], kws: tuple[str, ...],
+                            min_dur: int = 90, prefer_long: bool = False,
+                            page: int = 1) -> list[dict]:
+        found = []
+        seen = set()
+        for q in queries:
+            try:
+                u = (
+                    "https://api.dailymotion.com/videos?search="
+                    + urllib.parse.quote(q)
+                    + "&sort=relevance&fields=id,title,duration,owner.screenname,views_total"
+                    + f"&limit=20&longer_than=2&page={max(1, int(page))}"
+                )
+                r = self.session.get(u, timeout=8)
+                if r.status_code != 200:
+                    continue
+                lst = (r.json().get("list") or [])
+                for raw in lst:
+                    dm_id = str(raw.get("id") or "").strip()
+                    if not dm_id or f"dm_{dm_id}" in self.dead_ids or dm_id in seen:
+                        continue
+                    title = compact_text(raw.get("title") or "", 88)
+                    if not title:
+                        continue
+                    dur = int(raw.get("duration") or 0)
+                    if dur < min_dur:
+                        continue
+                    tl = title.lower()
+                    if kws and not any(w in tl for w in kws):
+                        continue
+                    if FOREIGN_SCRIPT_RE.search(title) and not VIET_DIACRITIC_RE.search(title):
+                        continue
+                    seen.add(dm_id)
+                    owner = str(raw.get("owner.screenname") or "YouTube VN").strip()
+                    views = int(raw.get("views_total") or 0)
+                    found.append({
+                        "id": f"dm_{dm_id}",
+                        "video_id": dm_id,
+                        "src": "dm",
+                        "region": "VN",
+                        "author": ("@" + owner.replace(" ", ""))[:26] if owner else "Doraemon VN",
+                        "title": title,
+                        "likes": max(120, views // 15),
+                        "comments": max(12, views // 140),
+                        "dur": dur,
+                        "page_url": f"https://www.dailymotion.com/video/{dm_id}",
+                    })
+                if len(found) >= 14:
+                    break
+            except Exception as e:
+                log_event(f"[YT-DM] Loi search '{q}': {e}")
+        if prefer_long:
+            found.sort(key=lambda x: (1 if x["dur"] >= 600 else 0, x["dur"]), reverse=True)
+        else:
+            # Uu tien ban co dau tieng Viet hoac do dai tap hoat hinh (3-30 phut)
+            found.sort(
+                key=lambda x: (
+                    1 if VIET_DIACRITIC_RE.search(x["title"]) else 0,
+                    1 if (180 <= x["dur"] <= 1900) else 0,
+                    x["likes"],
+                ),
+                reverse=True,
+            )
+        return found
+
+    def _search_youtube_flat(self, queries: list[str], kws: tuple[str, ...]) -> list[dict]:
+        if yt_dlp is None:
+            return []
+        found = []
+        seen = set()
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "skip_download": True,
+            "socket_timeout": 8,
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                for q in queries[:1]:
+                    info = ydl.extract_info(f"ytsearch8:{q}", download=False) or {}
+                    for e in (info.get("entries") or []):
+                        vid = str(e.get("id") or "").strip()
+                        if not vid or f"yt_{vid}" in self.dead_ids or vid in seen:
+                            continue
+                        title = compact_text(e.get("title") or "", 88)
+                        if not title:
+                            continue
+                        dur = int(e.get("duration") or 0)
+                        if dur <= 0:
+                            continue  # bo qua livestream 24/7 (khong co duration)
+                        seen.add(vid)
+                        ch = str(e.get("channel") or e.get("uploader") or "YouTube").strip()
+                        found.append({
+                            "id": f"yt_{vid}",
+                            "video_id": vid,
+                            "src": "yt",
+                            "region": "VN",
+                            "author": ("@" + ch.replace(" ", ""))[:26],
+                            "title": title,
+                            "likes": max(250, int((e.get("view_count") or 1000) // 25)),
+                            "comments": max(20, int((e.get("view_count") or 1000) // 250)),
+                            "dur": dur,
+                            "page_url": f"https://www.youtube.com/watch?v={vid}",
+                        })
+        except Exception as e:
+            log_event(f"[YT] ytsearch loi: {str(e)[:90]}")
+        return found
+
+    def _fetch_topic(self, topic: str, force: bool = False, more: bool = False):
+        if topic not in YT_TOPIC_MAP:
+            topic = "doraemon"
+        cur_pool = self.topic_pools.get(topic) or []
+        cur_ts = self.topic_ts.get(topic, 0.0)
+        if not more and not force and cur_pool and (time.time() - cur_ts < 300.0):
+            return
+
+        with self.api_lock:
+            cur_pool = self.topic_pools.get(topic) or []
+            cur_ts = self.topic_ts.get(topic, 0.0)
+            if not more and cur_pool and (time.time() - cur_ts < (5.0 if force else 300.0)):
+                return
+
+            _, label, dm_qs, kws, yt_qs, prefer_long = YT_TOPIC_MAP[topic]
+            page = self.topic_pages.get(topic, 1)
+            if more:
+                page += 1
+            elif force and cur_pool:
+                page = 1 if page >= 3 else page + 1
+            self.topic_pages[topic] = page
+
+            dm_items = self._search_dailymotion(dm_qs, kws, min_dur=90, prefer_long=prefer_long, page=page)
+            yt_items = [] if more else self._search_youtube_flat(yt_qs, kws)
+
+            # Giu nguon Dailymotion (khong bao gio bi geo-block tren Render) len dau, sau do den YouTube
+            existing = list(cur_pool) if more else []
+            seen = {it["id"] for it in existing}
+            merged = list(existing)
+            for it in dm_items + yt_items:
+                if it["id"] not in seen and it["id"] not in self.dead_ids:
+                    seen.add(it["id"])
+                    merged.append(it)
+
+            if not merged and topic in ("doraemon", "doraemon_movie"):
+                merged = self._seed_doraemon_items()
+
+            if merged:
+                self.topic_pools[topic] = merged[:40]
+                self.topic_ts[topic] = time.time()
+                dm_cnt = sum(1 for x in self.topic_pools[topic] if x.get("src") == "dm")
+                yt_cnt = sum(1 for x in self.topic_pools[topic] if x.get("src") == "yt")
+                log_event(f"[YT Feed] chu de={topic} ({label}): tong={len(self.topic_pools[topic])} (DM={dm_cnt}, YT={yt_cnt})")
+
+    def _build_topic_list(self, topic: str, query: str = "", force: bool = False, more: bool = False):
+        if topic not in YT_TOPIC_MAP:
+            topic = "doraemon"
+        self._fetch_topic(topic, force=force, more=more)
+        pool = list(self.custom_items) + list(self.topic_pools.get(topic) or [])
+        q_low = (query or "").strip().lower()
+        if q_low:
+            toks = [t for t in q_low.split() if t]
+            matched = [it for it in pool if any(tok in (it["title"] + " " + it["author"]).lower() for tok in toks)]
+            selected = matched if matched else pool
+        else:
+            selected = pool
+        with self.lock:
+            self.topic = topic
+            self.items = selected[:40]
+
+    def get_feed(self, topic: str = "", query: str = "", force: bool = False, more: bool = False) -> dict:
+        target = topic or self.topic or "doraemon"
+        if target not in YT_TOPIC_MAP:
+            target = "doraemon"
+        if more or force or (target != self.topic) or bool(query) or (not self.items):
+            self._build_topic_list(target, query, force=force, more=more)
+        with self.lock:
+            public_items = [
+                {
+                    "idx": idx,
+                    "id": it["id"],
+                    "src": it.get("src", "dm"),
+                    "region": it.get("region", "VN"),
+                    "author": it["author"],
+                    "title": it["title"],
+                    "likes": it["likes"],
+                    "comments": it["comments"],
+                    "dur": it["dur"],
+                }
+                for idx, it in enumerate(self.items)
+            ]
+            return {
+                "ok": True,
+                "app": "youtube",
+                "topic": self.topic,
+                "topicLabel": YT_TOPIC_MAP.get(self.topic, YT_TOPICS[0])[1],
+                "audio": bool(FFMPEG_EXE),
+                "seq": self.remote_seq,
+                "items": public_items,
+            }
+
+    def get_item(self, idx: int) -> dict | None:
+        with self.lock:
+            if not self.items:
+                return None
+            idx = max(0, min(len(self.items) - 1, int(idx)))
+            return dict(self.items[idx])
+
+    def _extract_ytdlp_urls(self, url: str, want_audio: bool, clients: list[str] | None = None) -> tuple[str, str, dict | None]:
+        if yt_dlp is None:
+            return "", "", None
+        fmt = (
+            "18/best[height<=360][acodec!=none]/bestvideo[height<=360][ext=mp4]+bestaudio/best[height<=360]/best"
+            if want_audio
+            else "bestvideo[height<=360][ext=mp4]/18/best[height<=360]/bestvideo[height<=480]/best"
+        )
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "socket_timeout": 10,
+            "format": fmt,
+        }
+        if shutil.which("node"):
+            opts["js_runtimes"] = {"node": {}}
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if not info:
+            return "", "", None
+        v_url = str(info.get("url") or "")
+        a_url = ""
+        rf = info.get("requested_formats") or []
+        if not v_url and rf:
+            v_url = str(rf[0].get("url") or "")
+            if len(rf) > 1:
+                a_url = str(rf[1].get("url") or "")
+        if v_url and not a_url:
+            a_url = v_url
+        return v_url, a_url, info
+
+    def resolve_media_urls(self, item: dict, want_audio: bool = False) -> tuple[str, str]:
+        if not item:
+            return "", ""
+        if item.get("direct_url"):
+            du = str(item["direct_url"])
+            return du, str(item.get("direct_audio") or du)
+
+        cache_key = (str(item.get("id") or item.get("page_url") or ""), bool(want_audio))
+        now = time.time()
+        with self.lock:
+            cached = self._media_cache.get(cache_key)
+            if cached and (now - cached[2] < 1200.0):
+                return cached[0], cached[1]
+
+        page_url = str(item.get("page_url") or "")
+        vid_id = str(item.get("video_id") or "")
+        src = str(item.get("src") or "")
+        v_url = ""
+        a_url = ""
+
+        # 1) Dailymotion metadata API + resolve variant .m3u8 (sieu nhanh ~0.4s, 0 geo-block, 0 bot-check)
+        if src == "dm" or "dailymotion.com/video/" in page_url:
+            if not vid_id:
+                m = re.search(r"/video/([a-zA-Z0-9]+)", page_url)
+                vid_id = m.group(1) if m else ""
+            if vid_id:
+                try:
+                    dm_hdrs = {
+                        "User-Agent": DM_UA,
+                        "Referer": "https://www.dailymotion.com/",
+                        "Origin": "https://www.dailymotion.com",
+                    }
+                    mr = self.session.get(
+                        f"https://www.dailymotion.com/player/metadata/video/{vid_id}",
+                        headers=dm_hdrs,
+                        timeout=6,
+                    )
+                    if mr.status_code == 200:
+                        quals = (mr.json().get("qualities") or {})
+                        master_url = ""
+                        for qk in ("380", "240", "480", "auto"):
+                            arr = quals.get(qk) or []
+                            for entry in arr:
+                                eu = str(entry.get("url") or "")
+                                if eu.startswith("http"):
+                                    master_url = eu
+                                    break
+                            if master_url:
+                                break
+                        if master_url:
+                            v_url = master_url
+                            # Resolve thang sang variant 380p/240p de ffmpeg mo tuc thi & khong bi 403
+                            if ".m3u8" in master_url:
+                                try:
+                                    pr = self.session.get(master_url, headers=dm_hdrs, timeout=6)
+                                    if pr.status_code == 200 and "#EXTM3U" in pr.text:
+                                        picked = ""
+                                        lines = [ln.strip() for ln in pr.text.splitlines() if ln.strip()]
+                                        for i_ln, ln in enumerate(lines):
+                                            if ln.startswith("#EXT-X-STREAM-INF:") and i_ln + 1 < len(lines):
+                                                cand_u = lines[i_ln + 1]
+                                                if cand_u.startswith("http"):
+                                                    if not picked:
+                                                        picked = cand_u
+                                                    if ('NAME="380"' in ln) or ('NAME="240"' in ln) or ('NAME="480"' in ln):
+                                                        picked = cand_u
+                                                        break
+                                        if picked:
+                                            v_url = picked
+                                except Exception:
+                                    pass
+                            a_url = v_url
+                except Exception as e:
+                    log_event(f"[YT-DM] Loi metadata {vid_id}: {e}")
+
+        # 2) YouTube / URL bat ky (hoac fallback neu DM metadata khong tra ve url)
+        if not v_url and page_url:
+            try:
+                v_url, a_url, _ = self._extract_ytdlp_urls(page_url, want_audio=want_audio)
+            except Exception as e1:
+                if "youtube.com" in page_url or "youtu.be" in page_url:
+                    try:
+                        v_url, a_url, _ = self._extract_ytdlp_urls(
+                            page_url, want_audio=want_audio, clients=["tv_embedded", "mediaconnect"]
+                        )
+                    except Exception as e2:
+                        log_event(f"[YT] Bo qua {item.get('id')}: {str(e2)[:80]}")
+                else:
+                    log_event(f"[YT] Bo qua {item.get('id')}: {str(e1)[:80]}")
+
+        if v_url:
+            with self.lock:
+                self._media_cache[cache_key] = (v_url, a_url or v_url, now)
+                if len(self._media_cache) > 64:
+                    oldest = min(self._media_cache.items(), key=lambda kv: kv[1][2])[0]
+                    self._media_cache.pop(oldest, None)
+            return v_url, a_url or v_url
+
+        item_id = str(item.get("id") or "")
+        if item_id:
+            self.dead_ids.add(item_id)
+        return "", ""
+
+    def resolve_url_or_search_and_enqueue(self, raw_input: str) -> tuple[bool, str, dict | None]:
+        raw = (raw_input or "").strip()
+        if not raw:
+            return False, "Hãy dán link YouTube hoặc nhập tên phim (vd: doraemon tập 10)", None
+
+        cand = None
+        if raw.startswith("http://") or raw.startswith("https://"):
+            if "dailymotion.com/video/" in raw:
+                m = re.search(r"/video/([a-zA-Z0-9]+)", raw)
+                vid = m.group(1) if m else str(int(time.time()))
+                cand = {
+                    "id": f"dm_{vid}",
+                    "video_id": vid,
+                    "src": "dm",
+                    "region": "VN",
+                    "author": "Dailymotion",
+                    "title": f"Video {vid}",
+                    "likes": 1000,
+                    "comments": 50,
+                    "dur": 600,
+                    "page_url": raw,
+                }
+            elif raw.lower().split("?")[0].endswith((".mp4", ".m3u8", ".webm")):
+                cand = {
+                    "id": f"dir_{abs(hash(raw))}",
+                    "video_id": "",
+                    "src": "direct",
+                    "region": "VN",
+                    "author": "Video URL",
+                    "title": compact_text(raw.split("/")[-1].split("?")[0] or "Video", 88),
+                    "likes": 100,
+                    "comments": 10,
+                    "dur": 600,
+                    "page_url": raw,
+                    "direct_url": raw,
+                }
+            else:
+                # YouTube / URL khac
+                title = "Video YouTube"
+                author = "YouTube"
+                dur = 600
+                v_url = ""
+                a_url = ""
+                try:
+                    v_url, a_url, info = self._extract_ytdlp_urls(raw, want_audio=False)
+                    if info:
+                        title = compact_text(info.get("title") or title, 88)
+                        author = ("@" + str(info.get("channel") or info.get("uploader") or "YouTube").replace(" ", ""))[:26]
+                        dur = int(info.get("duration") or dur)
+                except Exception:
+                    try:
+                        v_url, a_url, info = self._extract_ytdlp_urls(
+                            raw, want_audio=False, clients=["tv_embedded", "mediaconnect"]
+                        )
+                        if info:
+                            title = compact_text(info.get("title") or title, 88)
+                            author = ("@" + str(info.get("channel") or info.get("uploader") or "YouTube").replace(" ", ""))[:26]
+                            dur = int(info.get("duration") or dur)
+                    except Exception as e:
+                        return False, f"Không mở được link YouTube này ({str(e)[:60]})", None
+                if not v_url:
+                    return False, "Không lấy được luồng video từ link này", None
+                cand = {
+                    "id": f"yt_{abs(hash(raw))}",
+                    "video_id": "",
+                    "src": "yt",
+                    "region": "VN",
+                    "author": author,
+                    "title": title,
+                    "likes": 1500,
+                    "comments": 80,
+                    "dur": dur,
+                    "page_url": raw,
+                    "direct_url": v_url,
+                    "direct_audio": a_url or v_url,
+                }
+        else:
+            # Tu khoa tim kiem -> tim tren Dailymotion truoc (on dinh tren Cloud), sau do YouTube
+            dm_hits = self._search_dailymotion([raw], (), min_dur=30, prefer_long=False, page=1)
+            yt_hits = self._search_youtube_flat([raw], ())
+            candidates = dm_hits[:4] + yt_hits[:4]
+            for c in candidates:
+                v_url, _ = self.resolve_media_urls(c, want_audio=False)
+                if v_url:
+                    cand = c
+                    break
+            if not cand:
+                return False, f"Không tìm thấy phim phát được cho '{raw}'", None
+
+        v_check, _ = self.resolve_media_urls(cand, want_audio=False)
+        if not v_check:
+            return False, "Không lấy được luồng phát cho video này (có thể bị chặn vùng)", None
+
+        with self.lock:
+            self.custom_items = [cand] + [c for c in self.custom_items if c["id"] != cand["id"]][:6]
+            self.items = [cand] + [it for it in self.items if it["id"] != cand["id"]][:39]
+            self.remote_seq += 1
+            self.remote_cmd = "jump"
+            self.remote_idx = 0
+        log_event(f"[YT Remote] Da gui len M5: {cand['author']} - {cand['title']}")
+        return True, f"Đã gửi '{cand['title']}' lên M5StickC Plus!", cand
+
+    def set_remote_cmd(self, cmd: str, idx: int = 0):
+        with self.lock:
+            self.remote_seq += 1
+            self.remote_cmd = cmd
+            self.remote_idx = int(idx)
+
+    def get_remote_status(self) -> dict:
+        now = time.time()
+        with self.lock:
+            np_info = dict(self.now_playing)
+            np_age = now - float(np_info.get("ts") or 0.0)
+            np_info["active"] = bool(np_info.get("active") and np_age < 6.0)
+            np_info["hasPreview"] = bool(self.latest_frame_jpg and (now - self.latest_frame_ts) < 20.0)
+            return {
+                "seq": self.remote_seq,
+                "cmd": self.remote_cmd,
+                "idx": self.remote_idx,
+                "topic": self.topic,
+                "app": "youtube",
+                "sharp": FEED.sharp_mode,
+                "audio": bool(FFMPEG_EXE),
+                "cloudMode": FEED.cloud_mode,
+                "syncKey": FEED.sync_key,
+                "m5Online": (now - self.last_m5_ts) < 25.0,
+                "publicUrl": FEED.public_url,
+                "lanUrl": "" if FEED.cloud_mode else f"http://{get_lan_ip()}:{FEED.http_port}",
+                "nowPlaying": np_info,
+                "uptimeSec": int(now - _BOOT_TS),
+                "build": BUILD_TAG,
+            }
+
+    def update_preview(self, jpg_bytes: bytes, author: str, title: str,
+                       mode_tag: str, fps: int, prog_pm: int):
+        now = time.time()
+        with self.lock:
+            self.latest_frame_jpg = jpg_bytes
+            self.latest_frame_ts = now
+            self.last_m5_ts = now
+            self.now_playing = {
+                "active": True,
+                "author": author,
+                "title": title,
+                "mode": mode_tag,
+                "kb": round(len(jpg_bytes) / 1024.0, 1),
+                "fps": int(fps),
+                "prog": int(prog_pm),
+                "ts": now,
+            }
+        with FEED.lock:
+            FEED.latest_frame_jpg = jpg_bytes
+            FEED.latest_frame_ts = now
+
+    def clear_now_playing(self):
+        with self.lock:
+            self.now_playing["active"] = False
+
+    def mark_m5_seen(self):
+        with self.lock:
+            self.last_m5_ts = time.time()
+
+
+YT_FEED = YouTubeFeedManager()
+DM_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+DM_FFMPEG_HEADERS = f"User-Agent: {DM_UA}\r\nReferer: https://www.dailymotion.com/\r\nOrigin: https://www.dailymotion.com\r\n"
+
 
 def crop_and_enhance(frame: np.ndarray, target_w: int, target_h: int,
                      clahe=None, sharp_mode: bool = True) -> np.ndarray:
@@ -1004,12 +1641,15 @@ class AdaptiveJpegEncoder:
         return data
 
 
-def start_ffmpeg_audio_reader(src_path_or_url: str, stop_evt: threading.Event, audio_q: queue.Queue):
+def start_ffmpeg_audio_reader(src_path_or_url: str, stop_evt: threading.Event, audio_q: queue.Queue,
+                              http_headers: str = ""):
     if not FFMPEG_EXE:
         return None
     is_local = os.path.exists(src_path_or_url)
     cmd = [FFMPEG_EXE, "-hide_banner", "-loglevel", "error", "-threads", "1"]
-    if not is_local:
+    if http_headers and not is_local:
+        cmd += ["-headers", http_headers]
+    if not is_local and ".m3u8" not in src_path_or_url.lower():
         cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
     cmd += [
         "-i", src_path_or_url,
@@ -1071,7 +1711,7 @@ WEB_REMOTE_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>aloalo OS — TikTok Web Dashboard (VN HD)</title>
+<title>aloalo OS — TikTok & YouTube Doraemon Dashboard</title>
 <style>
   :root{
     --bg:#06070d;
@@ -1080,8 +1720,9 @@ WEB_REMOTE_HTML = """<!doctype html>
     --line:rgba(255,255,255,.11);
     --cyan:#25f4ee;
     --rose:#fe2c55;
+    --yt:#ff1c38;
+    --amber:#ffc436;
     --mint:#34d399;
-    --amber:#fbbf24;
     --txt:#f6f8ff;
     --mut:#9aa7c0;
   }
@@ -1099,7 +1740,7 @@ WEB_REMOTE_HTML = """<!doctype html>
   .wrap{max-width:1040px;margin:0 auto}
   .topbar{
     display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
-    margin-bottom:16px;padding:14px 16px;border-radius:20px;
+    margin-bottom:14px;padding:14px 16px;border-radius:20px;
     background:var(--glass);border:1px solid var(--line);
     backdrop-filter:blur(22px) saturate(150%);
     box-shadow:0 12px 36px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.12);
@@ -1109,8 +1750,9 @@ WEB_REMOTE_HTML = """<!doctype html>
     width:44px;height:44px;border-radius:14px;background:#07070c;
     border:1px solid rgba(255,255,255,.18);display:grid;place-items:center;
     font-weight:900;font-size:22px;text-shadow:-2px 0 var(--cyan),2px 0 var(--rose);
-    box-shadow:0 0 24px rgba(254,44,85,.22);
+    box-shadow:0 0 24px rgba(254,44,85,.22);transition:all .2s;
   }
+  .logo.yt{background:var(--yt);text-shadow:none;box-shadow:0 0 24px rgba(255,28,56,.42);border-color:rgba(255,180,190,.45)}
   h1{margin:0;font-size:19px;letter-spacing:-.2px}
   .sub{font-size:12px;color:var(--mut);line-height:1.45}
   .pills{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
@@ -1122,6 +1764,14 @@ WEB_REMOTE_HTML = """<!doctype html>
   .pill.cloud{background:rgba(37,244,238,.14);border-color:rgba(37,244,238,.38);color:#aefcf9}
   .pill.on{background:rgba(52,211,153,.15);border-color:rgba(52,211,153,.4);color:#86efac}
   .pill.wait{background:rgba(251,191,36,.14);border-color:rgba(251,191,36,.35);color:#fde68a}
+  .mode-tabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
+  .mode-tab{
+    flex:1;min-width:190px;padding:11px 16px;border-radius:14px;font-weight:800;font-size:14px;
+    border:1px solid var(--line);background:rgba(19,22,36,.68);color:var(--mut);cursor:pointer;
+    transition:all .18s;
+  }
+  .mode-tab.active-tt{background:linear-gradient(135deg,rgba(37,244,238,.2),rgba(254,44,85,.35));color:#fff;border-color:var(--rose)}
+  .mode-tab.active-yt{background:linear-gradient(135deg,rgba(255,28,56,.85),rgba(255,112,67,.75));color:#fff;border-color:#ff9aa8;box-shadow:0 6px 20px rgba(255,28,56,.28)}
   .grid{display:grid;grid-template-columns:360px 1fr;gap:14px;align-items:start}
   @media(max-width:860px){.grid{grid-template-columns:1fr}}
   .card{
@@ -1134,24 +1784,25 @@ WEB_REMOTE_HTML = """<!doctype html>
     font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.7px;
     color:var(--mut);margin:0 0 10px;display:flex;justify-content:space-between;align-items:center;
   }
-  .m5-stage{display:flex;gap:14px;align-items:center}
+  .m5-stage{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
   .m5-bezel{
     width:116px;height:206px;flex-shrink:0;border-radius:18px;padding:6px;
     background:linear-gradient(160deg,#2c3044,#10121c);
     border:1px solid rgba(255,255,255,.22);
     box-shadow:0 14px 30px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.22);
-    position:relative;overflow:hidden;
+    position:relative;overflow:hidden;transition:width .25s,height .25s;
   }
+  .m5-bezel.land{width:206px;height:118px;border-radius:15px;padding:5px}
   .m5-screen{
     width:100%;height:100%;border-radius:12px;background:#07080f;
     overflow:hidden;position:relative;display:grid;place-items:center;
   }
-  .m5-screen img{width:100%;height:100%;object-fit:cover;display:none}
-  .m5-idle{text-align:center;padding:10px;font-size:11px;color:var(--mut)}
-  .m5-idle .note{font-size:28px;margin-bottom:6px;text-shadow:-2px 0 var(--cyan),2px 0 var(--rose)}
+  .m5-screen img{width:100%;height:100%;object-fit:contain;display:none}
+  .m5-idle{text-align:center;padding:8px;font-size:11px;color:var(--mut)}
+  .m5-idle .note{font-size:24px;margin-bottom:4px;text-shadow:-2px 0 var(--cyan),2px 0 var(--rose)}
   .m5-prog{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(255,255,255,.16)}
   .m5-prog>i{display:block;height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--rose));transition:width .4s}
-  .m5-info{flex:1;min-width:0}
+  .m5-info{flex:1;min-width:120px}
   .np-author{font-size:14px;font-weight:800;color:var(--cyan);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .np-title{font-size:12px;color:#e4ebfa;margin-top:4px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
   .np-meta{font-size:11px;color:var(--mut);margin-top:8px}
@@ -1201,17 +1852,22 @@ WEB_REMOTE_HTML = """<!doctype html>
 <div class="wrap">
   <div class="topbar">
     <div class="brand">
-      <div class="logo">♪</div>
+      <div class="logo" id="brand_logo">♪</div>
       <div>
-        <h1>aloalo OS • TikTok Web Dashboard</h1>
-        <div class="sub">Server Việt Nam 100% (VN) • HD Siêu Mượt • Điều khiển & Lướt từ xa</div>
+        <h1 id="brand_title">aloalo OS • TikTok & YouTube Dashboard</h1>
+        <div class="sub" id="brand_sub">TikTok VN 100% (9:16) & YouTube Doraemon (16:9) • Siêu mượt AVM5</div>
       </div>
     </div>
     <div class="pills">
       <span id="p_mode" class="pill cloud">⏳ Đang kết nối...</span>
-      <span id="p_m5" class="pill wait">🟡 Chờ M5 mở TikTok</span>
-      <span class="pill">🇻🇳 VN 100%</span>
+      <span id="p_m5" class="pill wait">🟡 Chờ M5 kết nối</span>
+      <span class="pill" id="p_tag">🇻🇳 VN</span>
     </div>
+  </div>
+
+  <div class="mode-tabs">
+    <button id="tab_tt" class="mode-tab active-tt" onclick="switchApp('tt')">♪ TikTok VN (9:16)</button>
+    <button id="tab_yt" class="mode-tab" onclick="switchApp('yt')">▶ YouTube • Doraemon (16:9)</button>
   </div>
 
   <div class="grid">
@@ -1222,20 +1878,20 @@ WEB_REMOTE_HTML = """<!doctype html>
           <span id="np_badge" style="color:var(--cyan)">Sẵn sàng</span>
         </div>
         <div class="m5-stage">
-          <div class="m5-bezel">
+          <div class="m5-bezel" id="m5_bezel">
             <div class="m5-screen">
               <img id="preview_img" alt="M5 Live">
               <div id="preview_idle" class="m5-idle">
-                <div class="note">♪</div>
-                Tự động phát 100% ngay khi mở <b>TikTok</b> trên M5
+                <div class="note" id="idle_icon">♪</div>
+                <span id="idle_txt">Tự động phát 100% khi mở <b>TikTok</b> trên M5</span>
               </div>
               <div class="m5-prog"><i id="np_prog"></i></div>
             </div>
           </div>
           <div class="m5-info">
             <div id="np_author" class="np-author">aloalo TikTok</div>
-            <div id="np_title" class="np-title">Mở mục TikTok trên M5 là tự phát ngay 100% — không cần bấm Phát trên Web.</div>
-            <div id="np_meta" class="np-meta">HD Siêu Mượt • 11025Hz Audio</div>
+            <div id="np_title" class="np-title">Mở mục TikTok hoặc YouTube trên M5 là tự phát ngay — không cần bấm Phát trên Web.</div>
+            <div id="np_meta" class="np-meta">Video-Only Turbo • 16 fps</div>
           </div>
         </div>
       </div>
@@ -1253,10 +1909,10 @@ WEB_REMOTE_HTML = """<!doctype html>
         </div>
         <div class="row">
           <button onclick="forceSync()">📡 Đồng bộ M5</button>
-          <button onclick="loadFeed(curTopic,0,1)">🔄 Tải thêm VN</button>
+          <button onclick="loadFeed(curTopic,0,1)">🔄 Tải thêm</button>
           <button id="btn_stop" class="danger" style="display:none" onclick="stopServer()">⏹ Tắt máy chủ</button>
         </div>
-        <div class="sub" style="margin-top:9px">Trên M5: <b>Dưới</b> lướt tiếp • <b>Trên</b> quay lại • <b>Giữa</b> dừng / 2× thả tim • <b>Giữ Giữa</b> tắt tiếng.</div>
+        <div class="sub" style="margin-top:9px">Trên M5: <b>Dưới</b> tập/video tiếp • <b>Trên</b> quay lại • <b>Giữa</b> dừng / 2× thả tim • <b>Giữ Trên</b> mở Menu chủ đề.</div>
         <div id="msg"></div>
       </div>
 
@@ -1268,7 +1924,7 @@ WEB_REMOTE_HTML = """<!doctype html>
         </div>
         <div class="qr-wrap">
           <img id="qr_img" class="qr-img" alt="QR Remote">
-          <div class="sub" id="remote_hint">Quét mã QR bằng điện thoại để mở trang điều khiển này từ bất kỳ đâu (Wi-Fi / 4G). M5 tự động nhận link, không cần nhập tay!</div>
+          <div class="sub" id="remote_hint">Quét mã QR bằng điện thoại để điều khiển TikTok & YouTube Doraemon từ bất kỳ đâu (Wi-Fi / 4G).</div>
         </div>
       </div>
 
@@ -1283,11 +1939,11 @@ WEB_REMOTE_HTML = """<!doctype html>
 
     <div class="card">
       <div class="card-title">
-        <span>Bảng tin TikTok Việt Nam</span>
+        <span id="feed_title">Bảng tin TikTok Việt Nam</span>
         <span id="feed_cnt" style="color:var(--cyan)">0 video</span>
       </div>
       <div class="feed-head">
-        <input id="q" placeholder="Tìm nhanh trong danh sách VN..." oninput="filterLocal()">
+        <input id="q" placeholder="Tìm nhanh trong danh sách..." oninput="filterLocal()">
         <button style="white-space:nowrap" onclick="loadFeed(curTopic,0,0,1)">↻ Đổi mới</button>
       </div>
       <div class="row" id="chips" style="margin-top:0"></div>
@@ -1296,15 +1952,39 @@ WEB_REMOTE_HTML = """<!doctype html>
   </div>
 </div>
 <script>
-const TOPICS=[['trending','Xu hướng VN'],['hai','Hài hước'],['nhac','Nhạc Hot'],['game','Game'],['amthuc','Ẩm thực'],['thucung','Thú cưng'],['congnghe','Công nghệ']];
+const TT_TOPICS=[['trending','Xu hướng VN'],['hai','Hài hước'],['nhac','Nhạc Hot'],['game','Game'],['amthuc','Ẩm thực'],['thucung','Thú cưng'],['congnghe','Công nghệ']];
+const YT_TOPICS=[['doraemon','Doraemon Hoạt Hình'],['doraemon_movie','Doraemon Phim Dài'],['conan','Thám Tử Conan'],['shin','Shin Bút Chì'],['hoathinh','Hoạt Hình Vui'],['hai_yt','Hài • Giải Trí'],['nhac_yt','MV Nhạc Việt']];
+let curApp='tt';
 let curTopic='trending';
 let sharpOn=true;
 let curItems=[];
 let curRemoteUrl='';
 let logsVisible=true;
 let previewActive=false;
-let autoTriggered=false;
 
+function apiBase(){return curApp==='yt'?'/api/yt':'/api';}
+function topicsNow(){return curApp==='yt'?YT_TOPICS:TT_TOPICS;}
+function switchApp(app){
+  curApp=app;
+  const isYt=(app==='yt');
+  curTopic=isYt?'doraemon':'trending';
+  document.getElementById('tab_tt').className='mode-tab'+(isYt?'':' active-tt');
+  document.getElementById('tab_yt').className='mode-tab'+(isYt?' active-yt':'');
+  const lg=document.getElementById('brand_logo');
+  lg.textContent=isYt?'▶':'♪';
+  lg.className='logo'+(isYt?' yt':'');
+  document.getElementById('m5_bezel').className='m5-bezel'+(isYt?' land':'');
+  document.getElementById('idle_icon').textContent=isYt?'▶':'♪';
+  document.getElementById('idle_txt').innerHTML=isYt?'Tự phát <b>Doraemon 16:9</b> khi mở <b>YouTube</b> trên M5':'Tự động phát 100% khi mở <b>TikTok</b> trên M5';
+  document.getElementById('url').placeholder=isYt?'Dán link YouTube bất kỳ hoặc gõ tìm phim Doraemon...':'Dán link TikTok bất kỳ (hoặc để trống và bấm Phát)';
+  document.getElementById('feed_title').textContent=isYt?'Phim Hoạt Hình YouTube • Doraemon':'Bảng tin TikTok Việt Nam';
+  document.getElementById('p_tag').textContent=isYt?'📺 16:9':'🇻🇳 VN';
+  document.getElementById('preview_img').style.display='none';
+  document.getElementById('preview_idle').style.display='block';
+  renderChips();
+  loadFeed(curTopic,0);
+  refreshStatus();
+}
 function renderSharpBtn(){
   const b=document.getElementById('btn_sharp');
   if(!b)return;
@@ -1314,20 +1994,26 @@ function renderSharpBtn(){
 async function toggleSharp(){
   sharpOn=!sharpOn; renderSharpBtn();
   await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:'sharp',on:sharpOn})});
-  setMsg(sharpOn?'Đã bật Video HD Siêu Mượt (4:2:0 Q74)!':'Đã chuyển sang chế độ nhẹ tiết kiệm mạng');
+  setMsg(sharpOn?'Đã bật Video HD Siêu Mượt (4:2:0)!':'Đã chuyển sang chế độ nhẹ tiết kiệm mạng');
 }
 function renderChips(){
-  document.getElementById('chips').innerHTML=TOPICS.map(([k,l])=>
+  document.getElementById('chips').innerHTML=topicsNow().map(([k,l])=>
     `<button class="chip ${k===curTopic?'on':''}" onclick="loadFeed('${k}',1)">${l}</button>`
   ).join('');
 }
+function fmtDur(s){
+  s=Number(s||0);
+  if(s>=60){const m=Math.floor(s/60);const r=s%60;return m+':'+String(r).padStart(2,'0');}
+  return s+'s';
+}
 function renderList(items){
   const list=document.getElementById('list');
-  document.getElementById('feed_cnt').textContent=(items.length)+' video VN';
-  if(!items.length){list.innerHTML='<div class="sub">Không có video phù hợp.</div>';return;}
-  list.innerHTML=items.map(it=>
-    `<div class="item"><div><div class="it-t"><b>${esc(it.author)}</b> ${esc(it.title)}</div><div class="it-m">🇻🇳 ${esc(it.region||'VN')} • ❤ ${fmt(it.likes)} • 💬 ${fmt(it.comments)} • ${it.dur}s</div></div><button class="cyan" onclick="cmd('jump',${it.idx})">▶ Phát</button></div>`
-  ).join('');
+  document.getElementById('feed_cnt').textContent=(items.length)+(curApp==='yt'?' tập':' video VN');
+  if(!items.length){list.innerHTML='<div class="sub">Không có nội dung phù hợp.</div>';return;}
+  list.innerHTML=items.map(it=>{
+    const badge=(curApp==='yt')?(it.src==='dm'?'📺 Full':'▶ YT'):('🇻🇳 '+esc(it.region||'VN'));
+    return `<div class="item"><div><div class="it-t"><b>${esc(it.author)}</b> ${esc(it.title)}</div><div class="it-m">${badge} • ❤ ${fmt(it.likes)} • ⏱ ${fmtDur(it.dur)}</div></div><button class="cyan" onclick="cmd('jump',${it.idx})">▶ Phát</button></div>`;
+  }).join('');
 }
 function filterLocal(){
   const q=(document.getElementById('q').value||'').trim().toLowerCase();
@@ -1337,29 +2023,28 @@ function filterLocal(){
 async function loadFeed(topic,push,more=0,refresh=0){
   curTopic=topic; renderChips();
   const list=document.getElementById('list');
-  if(!more) list.innerHTML='<div class="sub">Đang tải danh sách TikTok Việt Nam...</div>';
-  const r=await fetch('/api/feed?topic='+encodeURIComponent(topic)+(more?'&more=1':'')+(refresh?'&refresh=1':''));
+  if(!more) list.innerHTML='<div class="sub">Đang tải danh sách...</div>';
+  const r=await fetch(apiBase()+'/feed?topic='+encodeURIComponent(topic)+(more?'&more=1':'')+(refresh?'&refresh=1':''));
   const d=await r.json();
   curItems=d.items||[];
   filterLocal();
   if(push){
     await cmd('jump',0);
-    setMsg('Đã chuyển sang chủ đề '+d.topicLabel+' (100% VN) — tự động phát ngay lên M5!');
+    setMsg('Đã chuyển sang '+d.topicLabel+' — gửi lệnh phát lên M5!');
   }
-  if(more) setMsg('Đã nạp thêm video Việt Nam mới ('+curItems.length+' video)!');
+  if(more) setMsg('Đã nạp thêm nội dung mới ('+curItems.length+')!');
 }
 async function refreshStatus(){
   try{
-    const r=await fetch('/api/remote'); const s=await r.json();
+    const r=await fetch(apiBase()+'/remote'); const s=await r.json();
     sharpOn=(s.sharp!==false); renderSharpBtn();
     const pm=document.getElementById('p_mode');
     pm.textContent=s.cloudMode?'☁️ CLOUD 24/7':'💻 PC WEB DASHBOARD';
     const p5=document.getElementById('p_m5');
-    p5.textContent=s.m5Online?'🟢 M5 đang kết nối':'🟡 Chờ M5 mở TikTok';
+    p5.textContent=s.m5Online?('🟢 M5 đang xem '+(curApp==='yt'?'YouTube':'TikTok')):('🟡 Chờ M5 mở '+(curApp==='yt'?'YouTube':'TikTok'));
     p5.className='pill '+(s.m5Online?'on':'wait');
     document.getElementById('btn_stop').style.display=s.cloudMode?'none':'inline-block';
     document.getElementById('sync_key_lbl').textContent=s.syncKey||'';
-
     const bestUrl=s.publicUrl||window.location.origin||s.lanUrl||'';
     if(bestUrl && bestUrl!==curRemoteUrl){
       curRemoteUrl=bestUrl;
@@ -1372,15 +2057,10 @@ async function refreshStatus(){
     }
     const np=s.nowPlaying||{};
     previewActive=Boolean(np.active||np.hasPreview);
-    if(!autoTriggered && s.m5Online && !np.active){
-      autoTriggered=true;
-      await cmd('jump',0);
-      setMsg('Đã phát hiện M5 — tự động phát video đầu tiên!');
-    }
     if(np.author){
       document.getElementById('np_author').textContent=np.author;
-      document.getElementById('np_title').textContent=np.title||'Video TikTok Việt Nam';
-      document.getElementById('np_meta').textContent=(np.mode||'HD')+' • '+(np.kb||0)+' KB/khung • '+(np.fps||14)+' fps';
+      document.getElementById('np_title').textContent=np.title||'';
+      document.getElementById('np_meta').textContent=(np.mode||'16fps')+' • '+(np.kb||0)+' KB/khung • '+(np.fps||15)+' fps';
       document.getElementById('np_badge').textContent=np.active?'🔴 ĐANG CHIẾU':'⏸ TẠM DỪNG';
       document.getElementById('np_prog').style.width=Math.min(100,Math.round((np.prog||0)/10))+'%';
     }
@@ -1392,7 +2072,7 @@ function refreshPreview(){
   const idle=document.getElementById('preview_idle');
   const next=new Image();
   next.onload=()=>{img.src=next.src;img.style.display='block';idle.style.display='none';};
-  next.src='/api/preview.jpg?t='+Date.now();
+  next.src=apiBase()+'/preview.jpg?t='+Date.now();
 }
 async function refreshLogs(){
   if(!logsVisible) return;
@@ -1413,17 +2093,17 @@ async function sendOrPlay(){
   const u=document.getElementById('url').value.trim();
   if(!u){
     await cmd('jump',0);
-    setMsg('Đã phát ngay video đầu tiên lên M5! Lướt bằng nút trên M5 nhé.');
+    setMsg('Đã phát ngay mục đầu tiên lên M5!');
     return;
   }
-  setMsg('Đang giải mã & đẩy video lên M5...');
-  const r=await fetch('/api/play_url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u})});
+  setMsg('Đang tìm / giải mã & đẩy video lên M5...');
+  const r=await fetch(apiBase()+'/play_url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u})});
   const d=await r.json();
   setMsg(d.msg||(d.ok?'OK':'Lỗi'));
   if(d.ok){document.getElementById('url').value='';loadFeed(curTopic,0);}
 }
 async function cmd(c,idx=0){
-  await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:c,idx})});
+  await fetch(apiBase()+'/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:c,idx})});
   setMsg('Đã gửi lệnh lên M5 — chuyển video ngay lập tức!');
 }
 async function forceSync(){
@@ -1432,7 +2112,7 @@ async function forceSync(){
   setMsg(d.ok?'Đã đồng bộ thành công về M5 ('+(d.url||'LAN')+')!':'Đồng bộ gặp lỗi, thử lại sau vài giây.');
 }
 async function stopServer(){
-  if(!confirm('Tắt máy chủ TikTok trên máy tính này?')) return;
+  if(!confirm('Tắt máy chủ trên máy tính này?')) return;
   await fetch('/api/shutdown',{method:'POST'});
   setMsg('Đã gửi lệnh tắt máy chủ. Bạn có thể đóng tab này.');
 }
@@ -1485,11 +2165,27 @@ class TikTokHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
-            self._send_json(200, {"ok": True, "cloud": FEED.cloud_mode, "region": "VN", "build": "v4.0-VIDEO-TURBO"})
+            self._send_json(200, {"ok": True, "cloud": FEED.cloud_mode, "region": "VN", "build": BUILD_TAG})
             return
 
         if path == "/api/logs":
             self._send_json(200, {"ok": True, "logs": get_recent_logs(80)})
+            return
+
+        if path == "/api/yt/preview.jpg":
+            with YT_FEED.lock:
+                frame_jpg = YT_FEED.latest_frame_jpg
+            if not frame_jpg:
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(frame_jpg)))
+            self.end_headers()
+            self.wfile.write(frame_jpg)
             return
 
         if path == "/api/preview.jpg":
@@ -1527,9 +2223,44 @@ class TikTokHandler(BaseHTTPRequestHandler):
                 "topic": topic,
                 "m5Online": m5_on,
                 "publicUrl": pub_url,
-                "build": "v4.0-VIDEO-TURBO",
-                "version": "4.0-VIDEO-TURBO",
+                "build": BUILD_TAG,
+                "version": BUILD_TAG,
             })
+            return
+
+        if path == "/api/yt/remote":
+            if "M5StickC" in (self.headers.get("User-Agent") or ""):
+                YT_FEED.mark_m5_seen()
+            self._send_json(200, YT_FEED.get_remote_status())
+            return
+
+        if path == "/api/yt/feed":
+            if "M5StickC" in (self.headers.get("User-Agent") or ""):
+                YT_FEED.mark_m5_seen()
+            topic = (qs.get("topic") or [""])[0]
+            q = (qs.get("q") or [""])[0]
+            force = (qs.get("refresh") or ["0"])[0] == "1"
+            more = (qs.get("more") or ["0"])[0] == "1"
+            self._send_json(200, YT_FEED.get_feed(topic, q, force=force, more=more))
+            return
+
+        if path == "/api/yt/stream":
+            YT_FEED.mark_m5_seen()
+            topic = (qs.get("topic") or [""])[0]
+            more = (qs.get("more") or ["0"])[0] == "1"
+            idx = int((qs.get("idx") or ["0"])[0])
+            rot = int((qs.get("rot") or ["1"])[0])     # Mac dinh ngang 16:9 (240x132)
+            want_audio = (qs.get("audio") or ["0"])[0] == "1"
+            fps = max(8, min(20, int((qs.get("fps") or ["16"])[0])))
+            if not YT_FEED.items or more or (topic and topic != YT_FEED.topic):
+                YT_FEED.get_feed(topic or YT_FEED.topic, more=more)
+            with YT_FEED.lock:
+                total_cnt = len(YT_FEED.items)
+            if total_cnt <= 0:
+                self._send_json(404, {"ok": False, "err": "Khong co phim"})
+                return
+            self._stream_yt_video(idx=idx % total_cnt, total_cnt=total_cnt, rot=rot,
+                                  want_audio=want_audio, fps=fps)
             return
 
         if path == "/api/remote":
@@ -1616,6 +2347,27 @@ class TikTokHandler(BaseHTTPRequestHandler):
             data = json.loads(raw.decode("utf-8", errors="ignore") or "{}")
         except Exception:
             data = {}
+
+        if parsed.path == "/api/yt/play_url":
+            raw_in = data.get("url") or data.get("q") or ""
+            ok, msg, item = YT_FEED.resolve_url_or_search_and_enqueue(raw_in)
+            self._send_json(200 if ok else 400, {
+                "ok": ok,
+                "msg": msg,
+                "author": item["author"] if item else "",
+                "title": item["title"] if item else "",
+            })
+            return
+
+        if parsed.path == "/api/yt/cmd":
+            cmd = str(data.get("cmd") or "").strip().lower()
+            idx = int(data.get("idx") or 0)
+            if cmd in ("next", "prev", "jump"):
+                YT_FEED.set_remote_cmd(cmd, idx)
+                self._send_json(200, {"ok": True})
+                return
+            self._send_json(400, {"ok": False, "msg": "Lenh khong hop le"})
+            return
 
         if parsed.path == "/api/play_url":
             ok, msg, item = FEED.resolve_url_and_enqueue(data.get("url", ""))
@@ -1734,6 +2486,191 @@ class TikTokHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
         log_event(f"[Stream] Web chuyen video -> idx={target_idx}")
         return True
+
+    def _stream_yt_video(self, idx: int, total_cnt: int, rot: int, want_audio: bool, fps: int):
+        if not FFMPEG_EXE:
+            self._send_json(500, {"ok": False, "err": "Thieu ffmpeg"})
+            return
+
+        chosen = None
+        max_tries = min(6, total_cnt)
+        for step in range(max_tries):
+            cand_idx = (idx + step) % total_cnt
+            cand = YT_FEED.get_item(cand_idx)
+            if not cand:
+                continue
+            v_url, a_url = YT_FEED.resolve_media_urls(cand, want_audio=want_audio)
+            if v_url:
+                chosen = (cand, cand_idx, v_url, a_url)
+                if step > 0:
+                    log_event(f"[YT Stream] Bo qua tap #{idx} loi -> phat #{cand_idx} {cand['title'][:45]}")
+                break
+        if not chosen:
+            self._send_json(502, {"ok": False, "err": "Khong mo duoc luong YouTube/Doraemon"})
+            return
+
+        item, actual_idx, v_url, a_url = chosen
+        target_w, target_h = (240, 132) if int(rot) == 1 else (134, 238)
+        pipe_fps = 14 if IS_LOW_CPU else (12 if want_audio else min(16, int(fps)))
+        max_jpg = CLOUD_MAX_JPEG_BYTES if (FEED.cloud_mode or IS_LOW_CPU) else TURBO_MAX_JPEG_BYTES
+        qv = "14" if IS_LOW_CPU else "12"
+        dur_sec = max(10.0, float(item.get("dur") or 600.0))
+
+        # Pre-resolve tap ke tiep o nen
+        def _pre_resolve_next():
+            time.sleep(2.5 if IS_LOW_CPU else 0.2)
+            with YT_FEED.lock:
+                cur_list = list(YT_FEED.items)
+            if len(cur_list) > 1:
+                nxt = cur_list[(actual_idx + 1) % len(cur_list)]
+                YT_FEED.resolve_media_urls(nxt, want_audio=False)
+        threading.Thread(target=_pre_resolve_next, daemon=True).start()
+
+        is_dm = (item.get("src") == "dm") or ("dmcdn.net" in v_url) or ("dailymotion" in v_url)
+        ff_hdrs = DM_FFMPEG_HEADERS if is_dm else f"User-Agent: {DM_UA}\r\n"
+
+        stop_evt = threading.Event()
+        audio_q = queue.Queue(maxsize=4 if (FEED.cloud_mode or IS_LOW_CPU) else 8)
+        ff_audio_proc = None
+        if want_audio:
+            ff_audio_proc = start_ffmpeg_audio_reader(a_url or v_url, stop_evt, audio_q, http_headers=ff_hdrs)
+            if ff_audio_proc:
+                tw = time.monotonic()
+                while audio_q.empty() and (time.monotonic() - tw < 0.9):
+                    time.sleep(0.01)
+
+        cmd = [
+            FFMPEG_EXE, "-hide_banner", "-loglevel", "error", "-threads", "1",
+            "-fflags", "+nobuffer+discardcorrupt",
+        ]
+        if v_url.startswith("http"):
+            cmd += ["-headers", ff_hdrs]
+            if ".m3u8" not in v_url.lower():
+                cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
+        cmd += [
+            "-i", v_url, "-an",
+            "-vf", (
+                f"fps={pipe_fps},scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:"
+                f"flags=fast_bilinear,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2"
+            ),
+            "-pix_fmt", "yuvj420p", "-c:v", "mjpeg", "-q:v", qv,
+            "-f", "image2pipe", "pipe:1",
+        ]
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    bufsize=32768, creationflags=creationflags)
+        except Exception as e:
+            stop_evt.set()
+            if ff_audio_proc:
+                try:
+                    ff_audio_proc.terminate()
+                except Exception:
+                    pass
+            self._send_json(502, {"ok": False, "err": f"ffmpeg err: {e}"})
+            return
+
+        switched = False
+        frames_sent = 0
+        total_bytes = 0
+        audio_done = (ff_audio_proc is None)
+        try:
+            self._send_stream_headers_and_meta(item, actual_idx, total_cnt, pipe_fps,
+                                               1 if (want_audio and ff_audio_proc) else 0)
+            log_event(f"[YT LIVE] [{item.get('src','dm').upper()}] {item['title'][:48]} ({target_w}x{target_h}, {pipe_fps}fps, audio={int(bool(ff_audio_proc))})")
+            buf = bytearray()
+            frame_period = 1.0 / float(pipe_fps)
+            t0 = time.monotonic()
+            next_t = t0
+            start_seq = YT_FEED.remote_seq
+            eof_pipe = False
+
+            def _check_yt_switch() -> bool:
+                if YT_FEED.remote_seq == start_seq:
+                    return False
+                st = YT_FEED.get_remote_status()
+                c = st.get("cmd")
+                with YT_FEED.lock:
+                    cur_list = list(YT_FEED.items)
+                tot = max(1, len(cur_list))
+                if c == "jump":
+                    tgt = max(0, min(tot - 1, int(st.get("idx") or 0)))
+                elif c == "prev":
+                    tgt = (actual_idx - 1) % tot
+                else:
+                    tgt = (actual_idx + 1) % tot
+                self.wfile.write(struct.pack("<BBHI", 4, 0, tgt, 0))
+                self.wfile.flush()
+                log_event(f"[YT Stream] Web chuyen tap -> idx={tgt}")
+                return True
+
+            while not switched:
+                if _check_yt_switch():
+                    switched = True
+                    break
+                chunk = proc.stdout.read(8192)
+                if chunk:
+                    buf.extend(chunk)
+                else:
+                    eof_pipe = True
+                for raw_jpg in _extract_jpegs_from_buf(buf):
+                    if _check_yt_switch():
+                        switched = True
+                        break
+                    jpg = cap_jpeg_bytes(raw_jpg, max_jpg)
+                    if not jpg:
+                        continue
+                    now = time.monotonic()
+                    if now < next_t:
+                        time.sleep(next_t - now)
+                    elapsed = time.monotonic() - t0
+                    prog_pm = max(0, min(1000, int((elapsed / dur_sec) * 1000.0)))
+                    out_buf = bytearray(struct.pack("<BBHI", 1, 0, prog_pm, len(jpg)))
+                    out_buf.extend(jpg)
+                    sent_a = 0
+                    while not audio_done and sent_a < 2:
+                        try:
+                            achunk = audio_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if achunk is None:
+                            audio_done = True
+                            break
+                        out_buf.extend(struct.pack("<BBHI", 2, 0, prog_pm, len(achunk)))
+                        out_buf.extend(achunk)
+                        sent_a += 1
+                    self.wfile.write(out_buf)
+                    self.wfile.flush()
+                    frames_sent += 1
+                    total_bytes += len(jpg)
+                    if frames_sent == 1 or (frames_sent % 8 == 0):
+                        YT_FEED.update_preview(jpg, item["author"], item["title"],
+                                               f"YT-{pipe_fps}fps", pipe_fps, prog_pm)
+                    next_t = max(next_t + frame_period, time.monotonic() + frame_period * 0.65)
+                if eof_pipe:
+                    break
+
+            if not switched:
+                self.wfile.write(struct.pack("<BBHI", 3, 0, 1000, 0))
+                self.wfile.flush()
+                avg_b = total_bytes // max(1, frames_sent)
+                log_event(f"[YT XONG] {item['title'][:40]} ({frames_sent}f, avg={avg_b}B)")
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        except Exception as e:
+            log_event(f"[YT Stream] Loi: {e}")
+        finally:
+            stop_evt.set()
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            if ff_audio_proc is not None:
+                try:
+                    ff_audio_proc.terminate()
+                except Exception:
+                    pass
+            YT_FEED.clear_now_playing()
 
     def _stream_video_turbo(self, item: dict, actual_idx: int, total_cnt: int, rot: int, fps: int):
         target_w, target_h = (240, 132) if int(rot) == 1 else (134, 238)
@@ -2394,6 +3331,16 @@ def prefetch_startup():
         download_cached_mp4(top3[0])
         for it in top3:
             enqueue_pack_job(it, rot=0, fps=16)
+
+    # Nap truoc bang tin Doraemon & resolve san 2 tap dau de mo YouTube tren M5 phat tuc thi!
+    try:
+        YT_FEED.get_feed("doraemon", force=True)
+        with YT_FEED.lock:
+            yt_top2 = [dict(it) for it in YT_FEED.items[:2]]
+        for it in yt_top2:
+            YT_FEED.resolve_media_urls(it, want_audio=False)
+    except Exception as e:
+        log_event(f"[YT Prefetch] Loi: {e}")
 
 
 def main():
