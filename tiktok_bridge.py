@@ -11,6 +11,7 @@ aloalo OS — TikTok Bridge Server (Video 9:16 + Audio Dong Bo cho M5StickC Plus
 
 import argparse
 from collections import deque
+from contextlib import contextmanager
 import json
 import os
 import queue
@@ -40,7 +41,7 @@ except Exception:
 DEFAULT_HTTP_PORT = 11438
 DISCOVERY_PORT = 11439
 DISCOVERY_MAGIC = b"M5_TIKTOK_DISCOVER"
-BUILD_TAG = "v5.0-TIKTOK-YOUTUBE-DORAEMON"
+BUILD_TAG = "v5.1-POPS-KIDS-TURBO"
 DEFAULT_SYNC_KEY = "m5yt-d2acfa82e501296e"
 SYNC_KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote_sync.key")
 NTFY_BASE = "https://ntfy.sh"
@@ -48,9 +49,28 @@ AUDIO_RATE = 11025
 PCM_CHUNK_SAMPLES = 1102  # ~100ms @ 11025Hz
 PCM_CHUNK_BYTES = PCM_CHUNK_SAMPLES * 2
 MAX_JPEG_BYTES = 10000    # Gioi han cung cua buffer cu tren ESP32
-TURBO_MAX_JPEG_BYTES = 6400   # LAN/PC video-only: <=6.4KB vua khit triple-buffer 7KB/slot tren M5!
-SMOOTH_MAX_JPEG_BYTES = 6200  # Tuong thich nguoc che do co tieng
+TURBO_MAX_JPEG_BYTES = 4800   # LAN/PC video-only: <=4.8KB vua khit triple-buffer 5KB/slot tren M5!
+SMOOTH_MAX_JPEG_BYTES = 4800  # Tuong thich nguoc che do co tieng
 CLOUD_MAX_JPEG_BYTES = 3800   # Cloud video-only 16fps: ~2.6-3.4KB/khung (~48KB/s), sieu muot!
+_STREAM_CNT_LOCK = threading.Lock()
+_ACTIVE_STREAMS = 0
+
+
+@contextmanager
+def _active_stream_guard():
+    global _ACTIVE_STREAMS
+    with _STREAM_CNT_LOCK:
+        _ACTIVE_STREAMS += 1
+    try:
+        yield
+    finally:
+        with _STREAM_CNT_LOCK:
+            _ACTIVE_STREAMS = max(0, _ACTIVE_STREAMS - 1)
+
+
+def _has_active_streams() -> bool:
+    with _STREAM_CNT_LOCK:
+        return _ACTIVE_STREAMS > 0
 MP4_CACHE_DIR = os.path.join(tempfile.gettempdir(), "aloalo_tiktok_cache")
 AVM5_PACK_DIR = os.path.join(MP4_CACHE_DIR, "packs")
 os.makedirs(MP4_CACHE_DIR, exist_ok=True)
@@ -428,9 +448,12 @@ def _pack_worker_loop():
         item, rot, fps = _PACK_Q.get()
         key = pack_path_for(item, rot=rot, fps=fps)
         try:
+            # Khong bao gio chiem 0.1 vCPU tren Render khi M5 dang xem truc tiep!
+            while IS_LOW_CPU and _has_active_streams():
+                time.sleep(0.4)
             if not (os.path.exists(key) and os.path.getsize(key) > 4096):
                 build_avm5_pack(item, rot=rot, fps=fps)
-                time.sleep(0.08)
+                time.sleep(0.12)
         except Exception as e:
             log_event(f"[Pack] Worker err: {e}")
         finally:
@@ -910,23 +933,37 @@ class FeedManager:
 FEED = FeedManager()
 
 # =============================================================================
-# YouTube / Doraemon Vietnamese Cartoon Engine (Datacenter-Safe Dual Source)
+# YouTube / POPS Kids Doraemon Engine (100% POPS Kids cho Doraemon!)
 # =============================================================================
+POPS_KIDS_CHANNEL_ID = "UC5ezaYrzZpyItPSRG27MLpg"
+POPS_KIDS_SEED_EPISODES = [
+    ("bCJnc_6rQ64", "[S14] Doraemon - Tập 692: Hồ câu tìm đồ thất lạc và cần câu", 1364),
+    ("LOJ1vs2oy_o", "[S13] Doraemon - Tập 668: Khóa Kéo Thần Kỳ [Bản Lồng Tiếng]", 1005),
+    ("cf21W-C33MA", "[S12] Doraemon - Tập 586: Paopao Đi Lạc [Bản Lồng Tiếng]", 1199),
+    ("yZSwBQM2WYo", "[S14] Doraemon - Tập 691: Khí Rắn-Lỏng-Khí [Lồng Tiếng]", 1469),
+    ("fdvjUzPjEbA", "[S14] Doraemon - Tập 690: Bữa tối âm nhạc của Jaian", 1469),
+    ("bxL-ue5gAM8", "[S14] Doraemon - Tập 689: Ruộng lúa trên chiếu Tatami", 1405),
+    ("jQO-IhurFR8", "[S13] Doraemon - Tập 644: Dõi Theo Doraemon [Lồng Tiếng]", 1469),
+    ("f1gvrk7zW7E", "Doraemon [S3] Tuyển Tập 58 - Bản Lồng Tiếng", 2681),
+    ("bvb9SVkmYJk", "Series Ăn Cơm Cùng Doraemon #232 - POPS Kids", 3984),
+    ("0HiUbfY3Q1A", "Series Ăn Cơm Cùng Doraemon #229 - POPS Kids", 3799),
+]
+
 YT_TOPICS = [
     (
         "doraemon",
-        "Doraemon Hoạt Hình",
-        ["doremon tap", "doremon tieng viet", "phim hoat hinh doremon"],
-        ("doraemon", "doremon", "đôrêmon", "đô rê mon", "nobita"),
-        ["hoạt hình doraemon tiếng việt", "doremon lồng tiếng"],
+        "Doraemon • POPS Kids",
+        [],  # Chi lay 100% tu kenh chinh chu POPS Kids tren YouTube!
+        ("doraemon", "doremon", "đôrêmon", "đô rê mon", "nobita", "mèo ú"),
+        ["POPS Kids Doraemon tập lồng tiếng"],
         False,
     ),
     (
         "doraemon_movie",
-        "Doraemon Phim Dài",
-        ["doremon tap dai", "phim dai doremon", "doremon dac biet", "doremon tap"],
-        ("doraemon", "doremon", "đôrêmon", "đô rê mon", "nobita"),
-        ["doraemon movie tiếng việt", "phim dài doraemon lồng tiếng"],
+        "Doraemon Dài • POPS Kids",
+        [],  # Chi lay 100% tu kenh chinh chu POPS Kids tren YouTube!
+        ("doraemon", "doremon", "đôrêmon", "đô rê mon", "nobita", "mèo ú"),
+        ["POPS Kids Doraemon tuyển tập dài"],
         True,
     ),
     (
@@ -972,15 +1009,6 @@ YT_TOPICS = [
 ]
 YT_TOPIC_MAP = {row[0]: row for row in YT_TOPICS}
 
-# Danh sach du phong cac tap Doraemon tieng Viet da xac thuc tren Dailymotion
-DORAEMON_EMERGENCY_SEED = [
-    ("x4un5xx", "Tập 24 - Doremon", 1432, "Doraemon VN"),
-    ("x4un1gh", "Tập 20 - Doremon", 1299, "Doraemon VN"),
-    ("x4u8rjb", "Tập 8 - Doremon", 1443, "Doraemon VN"),
-    ("x355c18", "Doremon tiếng việt đặc biệt Đội Quân Đôrêmon", 379, "Doraemon VN"),
-    ("x3x6f9l", "Phim hoạt hình Doremon Tiếng Việt Tập 127 [Full]", 540, "Doraemon VN"),
-]
-
 
 class YouTubeFeedManager:
     def __init__(self):
@@ -993,7 +1021,8 @@ class YouTubeFeedManager:
         self.custom_items: list[dict] = []
         self.items: list[dict] = []
         self.dead_ids: set[str] = set()
-        self._media_cache: dict[tuple[str, bool], tuple[str, str, float]] = {}
+        self.last_resolve_err: str = ""
+        self._media_cache: dict[tuple[str, bool], tuple[str, str, str, float]] = {}
         self.remote_seq = 0
         self.remote_cmd = ""
         self.remote_idx = 0
@@ -1015,24 +1044,105 @@ class YouTubeFeedManager:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         })
 
-    def _seed_doraemon_items(self) -> list[dict]:
+    def _seed_pops_kids_items(self) -> list[dict]:
         out = []
-        for dm_id, title, dur, ch in DORAEMON_EMERGENCY_SEED:
-            if dm_id in self.dead_ids:
+        for vid, title, dur in POPS_KIDS_SEED_EPISODES:
+            if f"yt_{vid}" in self.dead_ids:
                 continue
             out.append({
-                "id": f"dm_{dm_id}",
-                "video_id": dm_id,
-                "src": "dm",
+                "id": f"yt_{vid}",
+                "video_id": vid,
+                "src": "yt",
                 "region": "VN",
-                "author": ch,
+                "author": "POPS Kids",
                 "title": compact_text(title, 88),
-                "likes": 12500,
-                "comments": 480,
+                "likes": 25000,
+                "comments": 950,
                 "dur": int(dur),
-                "page_url": f"https://www.dailymotion.com/video/{dm_id}",
+                "page_url": f"https://www.youtube.com/watch?v={vid}",
             })
         return out
+
+    def _is_pops_kids_entry(self, entry: dict) -> bool:
+        ch_id = str(entry.get("channel_id") or entry.get("uploader_id") or "").strip()
+        ch_name = str(entry.get("channel") or entry.get("uploader") or "").strip().lower()
+        return (
+            ch_id == POPS_KIDS_CHANNEL_ID
+            or "pops kids" in ch_name
+            or "popskids" in ch_id.lower()
+        )
+
+    def _fetch_pops_kids_doraemon(self, prefer_long: bool = False, more: bool = False) -> list[dict]:
+        found = []
+        seen = set()
+        if yt_dlp is not None:
+            opts_ch = {
+                "quiet": True,
+                "no_warnings": True,
+                "extract_flat": True,
+                "skip_download": True,
+                "playlistend": 60,
+                "socket_timeout": 10,
+            }
+            kws = ("doraemon", "doremon", "đôrêmon", "đô rê mon", "nobita", "mèo ú")
+
+            def _accept_entry(e: dict, from_channel_page: bool = False):
+                vid = str(e.get("id") or "").strip()
+                if not vid or len(vid) != 11 or f"yt_{vid}" in self.dead_ids or vid in seen:
+                    return
+                if not from_channel_page and not self._is_pops_kids_entry(e):
+                    return
+                title = compact_text(e.get("title") or "", 88)
+                tl = title.lower()
+                if not title or not any(k in tl for k in kws):
+                    return
+                dur = int(e.get("duration") or 0)
+                if dur < 180:
+                    return  # Loai Shorts & livestream 24/7 (khong co duration)
+                seen.add(vid)
+                found.append({
+                    "id": f"yt_{vid}",
+                    "video_id": vid,
+                    "src": "yt",
+                    "region": "VN",
+                    "author": "POPS Kids",
+                    "title": title,
+                    "likes": max(500, int((e.get("view_count") or 12000) // 25)),
+                    "comments": max(30, int((e.get("view_count") or 12000) // 250)),
+                    "dur": dur,
+                    "page_url": f"https://www.youtube.com/watch?v={vid}",
+                })
+
+            try:
+                with yt_dlp.YoutubeDL(opts_ch) as ydl:
+                    ch_info = ydl.extract_info("https://www.youtube.com/@POPSKids/videos", download=False) or {}
+                    for e in (ch_info.get("entries") or []):
+                        if isinstance(e, dict):
+                            _accept_entry(e, from_channel_page=True)
+            except Exception as e:
+                log_event(f"[POPS Kids] Loi quet @POPSKids/videos: {str(e)[:80]}")
+
+            try:
+                q_str = "ytsearch25:POPS Kids Doraemon tuyển tập" if (prefer_long or more) else "ytsearch25:POPS Kids Doraemon tập lồng tiếng"
+                with yt_dlp.YoutubeDL({**opts_ch, "playlistend": 25}) as ydl:
+                    s_info = ydl.extract_info(q_str, download=False) or {}
+                    for e in (s_info.get("entries") or []):
+                        if isinstance(e, dict):
+                            _accept_entry(e, from_channel_page=False)
+            except Exception as e:
+                log_event(f"[POPS Kids] Loi ytsearch: {str(e)[:80]}")
+
+        # Bo sung seed chinh chu POPS Kids de luon san sang ngay lap tuc
+        for it in self._seed_pops_kids_items():
+            if it["video_id"] not in seen:
+                seen.add(it["video_id"])
+                found.append(it)
+
+        if prefer_long:
+            found.sort(key=lambda x: (1 if x["dur"] >= 2400 else 0, x["dur"]), reverse=True)
+        else:
+            found.sort(key=lambda x: (1 if (600 <= x["dur"] <= 3600) else 0, 1 if "tập" in x["title"].lower() else 0), reverse=True)
+        return found
 
     def _search_dailymotion(self, queries: list[str], kws: tuple[str, ...],
                             min_dur: int = 90, prefer_long: bool = False,
@@ -1158,6 +1268,21 @@ class YouTubeFeedManager:
                 return
 
             _, label, dm_qs, kws, yt_qs, prefer_long = YT_TOPIC_MAP[topic]
+            if topic in ("doraemon", "doraemon_movie"):
+                pk_items = self._fetch_pops_kids_doraemon(prefer_long=prefer_long, more=more)
+                existing = list(cur_pool) if more else []
+                seen = {it["id"] for it in existing}
+                merged = list(existing)
+                for it in pk_items:
+                    if it["id"] not in seen and it["id"] not in self.dead_ids:
+                        seen.add(it["id"])
+                        merged.append(it)
+                if merged:
+                    self.topic_pools[topic] = merged[:40]
+                    self.topic_ts[topic] = time.time()
+                    log_event(f"[POPS Kids] chu de={topic} ({label}): tong={len(self.topic_pools[topic])} tap 100% POPS Kids")
+                return
+
             page = self.topic_pages.get(topic, 1)
             if more:
                 page += 1
@@ -1168,7 +1293,6 @@ class YouTubeFeedManager:
             dm_items = self._search_dailymotion(dm_qs, kws, min_dur=90, prefer_long=prefer_long, page=page)
             yt_items = [] if more else self._search_youtube_flat(yt_qs, kws)
 
-            # Giu nguon Dailymotion (khong bao gio bi geo-block tren Render) len dau, sau do den YouTube
             existing = list(cur_pool) if more else []
             seen = {it["id"] for it in existing}
             merged = list(existing)
@@ -1176,9 +1300,6 @@ class YouTubeFeedManager:
                 if it["id"] not in seen and it["id"] not in self.dead_ids:
                     seen.add(it["id"])
                     merged.append(it)
-
-            if not merged and topic in ("doraemon", "doraemon_movie"):
-                merged = self._seed_doraemon_items()
 
             if merged:
                 self.topic_pools[topic] = merged[:40]
@@ -1245,9 +1366,9 @@ class YouTubeFeedManager:
         if yt_dlp is None:
             return "", "", None
         fmt = (
-            "18/best[height<=360][acodec!=none]/bestvideo[height<=360][ext=mp4]+bestaudio/best[height<=360]/best"
+            "18/best[height<=360][acodec!=none][vcodec^=avc1]/bestvideo[height<=360][vcodec^=avc1]+bestaudio/best[height<=360]/best"
             if want_audio
-            else "bestvideo[height<=360][ext=mp4]/18/best[height<=360]/bestvideo[height<=480]/best"
+            else "bestvideo[height<=360][vcodec^=avc1]/18/best[height<=360][vcodec^=avc1]/bestvideo[height<=480][vcodec^=avc1]/best[height<=360]/best"
         )
         opts = {
             "quiet": True,
@@ -1275,27 +1396,29 @@ class YouTubeFeedManager:
             a_url = v_url
         return v_url, a_url, info
 
-    def resolve_media_urls(self, item: dict, want_audio: bool = False) -> tuple[str, str]:
+    def resolve_media_urls(self, item: dict, want_audio: bool = False) -> tuple[str, str, str]:
+        self.last_resolve_err = ""
         if not item:
-            return "", ""
+            return "", "", ""
         if item.get("direct_url"):
-            du = str(item["direct_url"])
-            return du, str(item.get("direct_audio") or du)
+            du = str(item["direct_url"]).split("#")[0]
+            return du, str(item.get("direct_audio") or du).split("#")[0], f"User-Agent: {DM_UA}\r\n"
 
         cache_key = (str(item.get("id") or item.get("page_url") or ""), bool(want_audio))
         now = time.time()
         with self.lock:
             cached = self._media_cache.get(cache_key)
-            if cached and (now - cached[2] < 1200.0):
-                return cached[0], cached[1]
+            if cached and (now - cached[3] < 1200.0):
+                return cached[0], cached[1], cached[2]
 
         page_url = str(item.get("page_url") or "")
         vid_id = str(item.get("video_id") or "")
         src = str(item.get("src") or "")
         v_url = ""
         a_url = ""
+        hdr_str = ""
 
-        # 1) Dailymotion metadata API + resolve variant .m3u8 (sieu nhanh ~0.4s, 0 geo-block, 0 bot-check)
+        # 1) Dailymotion metadata API + resolve variant .m3u8
         if src == "dm" or "dailymotion.com/video/" in page_url:
             if not vid_id:
                 m = re.search(r"/video/([a-zA-Z0-9]+)", page_url)
@@ -1326,7 +1449,6 @@ class YouTubeFeedManager:
                                 break
                         if master_url:
                             v_url = master_url
-                            # Resolve thang sang variant 380p/240p de ffmpeg mo tuc thi & khong bi 403
                             if ".m3u8" in master_url:
                                 try:
                                     pr = self.session.get(master_url, headers=dm_hdrs, timeout=6)
@@ -1346,37 +1468,54 @@ class YouTubeFeedManager:
                                             v_url = picked
                                 except Exception:
                                     pass
+                            v_url = v_url.split("#")[0]
                             a_url = v_url
+                            hdr_str = DM_FFMPEG_HEADERS
                 except Exception as e:
                     log_event(f"[YT-DM] Loi metadata {vid_id}: {e}")
 
-        # 2) YouTube / URL bat ky (hoac fallback neu DM metadata khong tra ve url)
+        # 2) YouTube / URL bat ky
         if not v_url and page_url:
+            info = None
             try:
-                v_url, a_url, _ = self._extract_ytdlp_urls(page_url, want_audio=want_audio)
+                v_url, a_url, info = self._extract_ytdlp_urls(page_url, want_audio=want_audio)
             except Exception as e1:
+                err_s = str(e1)
+                if "not available in your country" in err_s.lower() or (FEED.cloud_mode and "not available" in err_s.lower()):
+                    self.last_resolve_err = "geo_vn"
                 if "youtube.com" in page_url or "youtu.be" in page_url:
                     try:
-                        v_url, a_url, _ = self._extract_ytdlp_urls(
+                        v_url, a_url, info = self._extract_ytdlp_urls(
                             page_url, want_audio=want_audio, clients=["tv_embedded", "mediaconnect"]
                         )
                     except Exception as e2:
-                        log_event(f"[YT] Bo qua {item.get('id')}: {str(e2)[:80]}")
+                        err2 = str(e2)
+                        if "not available in your country" in err2.lower() or (FEED.cloud_mode and "not available" in err2.lower()):
+                            self.last_resolve_err = "geo_vn"
+                        log_event(f"[YT] Bo qua {item.get('id')}: {err2[:90]}")
                 else:
-                    log_event(f"[YT] Bo qua {item.get('id')}: {str(e1)[:80]}")
+                    log_event(f"[YT] Bo qua {item.get('id')}: {err_s[:90]}")
+            if v_url:
+                v_url = v_url.split("#")[0]
+                a_url = (a_url or v_url).split("#")[0]
+                hh = (info or {}).get("http_headers") or {}
+                if hh:
+                    hdr_str = "".join(f"{k}: {v}\r\n" for k, v in hh.items())
+                else:
+                    hdr_str = f"User-Agent: {DM_UA}\r\n"
 
         if v_url:
             with self.lock:
-                self._media_cache[cache_key] = (v_url, a_url or v_url, now)
+                self._media_cache[cache_key] = (v_url, a_url or v_url, hdr_str, now)
                 if len(self._media_cache) > 64:
-                    oldest = min(self._media_cache.items(), key=lambda kv: kv[1][2])[0]
+                    oldest = min(self._media_cache.items(), key=lambda kv: kv[1][3])[0]
                     self._media_cache.pop(oldest, None)
-            return v_url, a_url or v_url
+            return v_url, a_url or v_url, hdr_str
 
         item_id = str(item.get("id") or "")
         if item_id:
             self.dead_ids.add(item_id)
-        return "", ""
+        return "", "", ""
 
     def resolve_url_or_search_and_enqueue(self, raw_input: str) -> tuple[bool, str, dict | None]:
         raw = (raw_input or "").strip()
@@ -1455,19 +1594,29 @@ class YouTubeFeedManager:
                     "direct_audio": a_url or v_url,
                 }
         else:
-            # Tu khoa tim kiem -> tim tren Dailymotion truoc (on dinh tren Cloud), sau do YouTube
-            dm_hits = self._search_dailymotion([raw], (), min_dur=30, prefer_long=False, page=1)
-            yt_hits = self._search_youtube_flat([raw], ())
-            candidates = dm_hits[:4] + yt_hits[:4]
+            # Tu khoa tim kiem: neu co 'doraemon'/'doremon' -> chi tim 100% POPS Kids!
+            raw_low = raw.lower()
+            if any(k in raw_low for k in ("doraemon", "doremon", "đôrêmon", "đô rê mon", "nobita")):
+                pk_hits = self._fetch_pops_kids_doraemon(prefer_long=False, more=False)
+                toks = [t for t in raw_low.split() if t not in ("doraemon", "doremon", "pops", "kids")]
+                if toks:
+                    pk_match = [c for c in pk_hits if any(t in c["title"].lower() for t in toks)]
+                    candidates = pk_match[:5] if pk_match else pk_hits[:4]
+                else:
+                    candidates = pk_hits[:4]
+            else:
+                dm_hits = self._search_dailymotion([raw], (), min_dur=30, prefer_long=False, page=1)
+                yt_hits = self._search_youtube_flat([raw], ())
+                candidates = dm_hits[:4] + yt_hits[:4]
             for c in candidates:
-                v_url, _ = self.resolve_media_urls(c, want_audio=False)
+                v_url, _, _ = self.resolve_media_urls(c, want_audio=False)
                 if v_url:
                     cand = c
                     break
             if not cand:
                 return False, f"Không tìm thấy phim phát được cho '{raw}'", None
 
-        v_check, _ = self.resolve_media_urls(cand, want_audio=False)
+        v_check, _, _ = self.resolve_media_urls(cand, want_audio=False)
         if not v_check:
             return False, "Không lấy được luồng phát cho video này (có thể bị chặn vùng)", None
 
@@ -1867,7 +2016,7 @@ WEB_REMOTE_HTML = """<!doctype html>
 
   <div class="mode-tabs">
     <button id="tab_tt" class="mode-tab active-tt" onclick="switchApp('tt')">♪ TikTok VN (9:16)</button>
-    <button id="tab_yt" class="mode-tab" onclick="switchApp('yt')">▶ YouTube • Doraemon (16:9)</button>
+    <button id="tab_yt" class="mode-tab" onclick="switchApp('yt')">▶ YouTube • POPS Kids Doraemon (16:9)</button>
   </div>
 
   <div class="grid">
@@ -1953,7 +2102,7 @@ WEB_REMOTE_HTML = """<!doctype html>
 </div>
 <script>
 const TT_TOPICS=[['trending','Xu hướng VN'],['hai','Hài hước'],['nhac','Nhạc Hot'],['game','Game'],['amthuc','Ẩm thực'],['thucung','Thú cưng'],['congnghe','Công nghệ']];
-const YT_TOPICS=[['doraemon','Doraemon Hoạt Hình'],['doraemon_movie','Doraemon Phim Dài'],['conan','Thám Tử Conan'],['shin','Shin Bút Chì'],['hoathinh','Hoạt Hình Vui'],['hai_yt','Hài • Giải Trí'],['nhac_yt','MV Nhạc Việt']];
+const YT_TOPICS=[['doraemon','Doraemon • POPS Kids'],['doraemon_movie','Doraemon Dài • POPS Kids'],['conan','Thám Tử Conan'],['shin','Shin Bút Chì'],['hoathinh','Hoạt Hình Vui'],['hai_yt','Hài • Giải Trí'],['nhac_yt','MV Nhạc Việt']];
 let curApp='tt';
 let curTopic='trending';
 let sharpOn=true;
@@ -2492,42 +2641,133 @@ class TikTokHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "err": "Thieu ffmpeg"})
             return
 
+        target_w, target_h = (240, 132) if int(rot) == 1 else (134, 238)
+        pipe_fps = 14 if IS_LOW_CPU else (12 if want_audio else min(16, int(fps)))
+        max_jpg = CLOUD_MAX_JPEG_BYTES if (FEED.cloud_mode or IS_LOW_CPU) else TURBO_MAX_JPEG_BYTES
+        qv = "14" if IS_LOW_CPU else "12"
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
         chosen = None
-        max_tries = min(6, total_cnt)
+        proc = None
+        first_jpg = b""
+        buf = bytearray()
+        max_tries = min(5, total_cnt)
+        saw_geo_vn = False
+
         for step in range(max_tries):
             cand_idx = (idx + step) % total_cnt
             cand = YT_FEED.get_item(cand_idx)
             if not cand:
                 continue
-            v_url, a_url = YT_FEED.resolve_media_urls(cand, want_audio=want_audio)
-            if v_url:
-                chosen = (cand, cand_idx, v_url, a_url)
+            v_url, a_url, ff_hdrs = YT_FEED.resolve_media_urls(cand, want_audio=want_audio)
+            if not v_url:
+                if YT_FEED.last_resolve_err == "geo_vn":
+                    saw_geo_vn = True
+                continue
+            if not ff_hdrs:
+                is_dm = (cand.get("src") == "dm") or ("dmcdn.net" in v_url) or ("dailymotion" in v_url)
+                ff_hdrs = DM_FFMPEG_HEADERS if is_dm else f"User-Agent: {DM_UA}\r\n"
+
+            ff_threads = "1" if IS_LOW_CPU else "2"
+            cmd = [
+                FFMPEG_EXE, "-hide_banner", "-loglevel", "warning", "-threads", ff_threads,
+                "-fflags", "+nobuffer+discardcorrupt",
+            ]
+            if v_url.startswith("http"):
+                cmd += ["-headers", ff_hdrs]
+                if ".m3u8" not in v_url.lower():
+                    cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
+            cmd += [
+                "-i", v_url, "-an",
+                "-vf", (
+                    f"fps={pipe_fps},scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:"
+                    f"flags=fast_bilinear,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2"
+                ),
+                "-pix_fmt", "yuvj420p", "-c:v", "mjpeg", "-q:v", qv,
+                "-f", "image2pipe", "pipe:1",
+            ]
+            try:
+                cand_proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    bufsize=32768, creationflags=creationflags
+                )
+            except Exception as e:
+                log_event(f"[YT Stream] Loi mo ffmpeg: {e}")
+                continue
+
+            # ZERO-FRAME GUARD: Cho khung JPEG hop le dau tien (toi da 12s) TRUOC KHI gui HTTP 200!
+            q_first: queue.Queue = queue.Queue(maxsize=4)
+            cand_buf = bytearray()
+
+            def _wait_frame0(p_ref, q_ref):
+                local_b = bytearray()
+                try:
+                    while True:
+                        ch = p_ref.stdout.read(4096)
+                        if not ch:
+                            q_ref.put(("eof", b""))
+                            break
+                        local_b.extend(ch)
+                        jpegs = _extract_jpegs_from_buf(local_b)
+                        if jpegs:
+                            q_ref.put(("ok", (jpegs, local_b)))
+                            break
+                except Exception:
+                    q_ref.put(("eof", b""))
+
+            threading.Thread(target=_wait_frame0, args=(cand_proc, q_first), daemon=True).start()
+            got_ok = False
+            try:
+                kind, val = q_first.get(timeout=12.0)
+                if kind == "ok":
+                    jlist, rem_b = val
+                    for rj in jlist:
+                        cj = cap_jpeg_bytes(rj, max_jpg)
+                        if cj and len(cj) > 100:
+                            first_jpg = cj
+                            got_ok = True
+                            break
+                    buf = rem_b
+            except queue.Empty:
+                pass
+
+            if got_ok:
+                chosen = (cand, cand_idx, v_url, a_url, ff_hdrs)
+                proc = cand_proc
                 if step > 0:
                     log_event(f"[YT Stream] Bo qua tap #{idx} loi -> phat #{cand_idx} {cand['title'][:45]}")
                 break
-        if not chosen:
-            self._send_json(502, {"ok": False, "err": "Khong mo duoc luong YouTube/Doraemon"})
+
+            # That bai 0 frame -> doc stderr chan doan & loai khoi pool
+            try:
+                cand_proc.terminate()
+                err_out = (cand_proc.stderr.read(320) or b"").decode("utf-8", "ignore").strip().replace("\r", " ").replace("\n", " | ")
+            except Exception:
+                err_out = ""
+            log_event(f"[YT Stream] Bo qua {cand['title'][:36]} (0f): {err_out[:180]}")
+            YT_FEED.dead_ids.add(str(cand.get("id") or ""))
+
+        if not chosen or proc is None or not first_jpg:
+            msg = (
+                "POPS Kids chi xem tu IP VN - Bat open_tiktok_web.vbs tren PC"
+                if (FEED.cloud_mode or saw_geo_vn)
+                else "Khong mo duoc luong POPS Kids"
+            )
+            self._send_json(503, {"ok": False, "err": msg})
             return
 
-        item, actual_idx, v_url, a_url = chosen
-        target_w, target_h = (240, 132) if int(rot) == 1 else (134, 238)
-        pipe_fps = 14 if IS_LOW_CPU else (12 if want_audio else min(16, int(fps)))
-        max_jpg = CLOUD_MAX_JPEG_BYTES if (FEED.cloud_mode or IS_LOW_CPU) else TURBO_MAX_JPEG_BYTES
-        qv = "14" if IS_LOW_CPU else "12"
+        item, actual_idx, v_url, a_url, ff_hdrs = chosen
         dur_sec = max(10.0, float(item.get("dur") or 600.0))
 
         # Pre-resolve tap ke tiep o nen
         def _pre_resolve_next():
-            time.sleep(2.5 if IS_LOW_CPU else 0.2)
+            time.sleep(4.0 if IS_LOW_CPU else 0.4)
             with YT_FEED.lock:
                 cur_list = list(YT_FEED.items)
             if len(cur_list) > 1:
                 nxt = cur_list[(actual_idx + 1) % len(cur_list)]
                 YT_FEED.resolve_media_urls(nxt, want_audio=False)
         threading.Thread(target=_pre_resolve_next, daemon=True).start()
-
-        is_dm = (item.get("src") == "dm") or ("dmcdn.net" in v_url) or ("dailymotion" in v_url)
-        ff_hdrs = DM_FFMPEG_HEADERS if is_dm else f"User-Agent: {DM_UA}\r\n"
 
         stop_evt = threading.Event()
         audio_q = queue.Queue(maxsize=4 if (FEED.cloud_mode or IS_LOW_CPU) else 8)
@@ -2539,138 +2779,115 @@ class TikTokHandler(BaseHTTPRequestHandler):
                 while audio_q.empty() and (time.monotonic() - tw < 0.9):
                     time.sleep(0.01)
 
-        cmd = [
-            FFMPEG_EXE, "-hide_banner", "-loglevel", "error", "-threads", "1",
-            "-fflags", "+nobuffer+discardcorrupt",
-        ]
-        if v_url.startswith("http"):
-            cmd += ["-headers", ff_hdrs]
-            if ".m3u8" not in v_url.lower():
-                cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
-        cmd += [
-            "-i", v_url, "-an",
-            "-vf", (
-                f"fps={pipe_fps},scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:"
-                f"flags=fast_bilinear,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2"
-            ),
-            "-pix_fmt", "yuvj420p", "-c:v", "mjpeg", "-q:v", qv,
-            "-f", "image2pipe", "pipe:1",
-        ]
-        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    bufsize=32768, creationflags=creationflags)
-        except Exception as e:
-            stop_evt.set()
-            if ff_audio_proc:
-                try:
-                    ff_audio_proc.terminate()
-                except Exception:
-                    pass
-            self._send_json(502, {"ok": False, "err": f"ffmpeg err: {e}"})
-            return
-
         switched = False
         frames_sent = 0
         total_bytes = 0
         audio_done = (ff_audio_proc is None)
-        try:
-            self._send_stream_headers_and_meta(item, actual_idx, total_cnt, pipe_fps,
-                                               1 if (want_audio and ff_audio_proc) else 0)
-            log_event(f"[YT LIVE] [{item.get('src','dm').upper()}] {item['title'][:48]} ({target_w}x{target_h}, {pipe_fps}fps, audio={int(bool(ff_audio_proc))})")
-            buf = bytearray()
-            frame_period = 1.0 / float(pipe_fps)
-            t0 = time.monotonic()
-            next_t = t0
-            start_seq = YT_FEED.remote_seq
-            eof_pipe = False
-
-            def _check_yt_switch() -> bool:
-                if YT_FEED.remote_seq == start_seq:
-                    return False
-                st = YT_FEED.get_remote_status()
-                c = st.get("cmd")
-                with YT_FEED.lock:
-                    cur_list = list(YT_FEED.items)
-                tot = max(1, len(cur_list))
-                if c == "jump":
-                    tgt = max(0, min(tot - 1, int(st.get("idx") or 0)))
-                elif c == "prev":
-                    tgt = (actual_idx - 1) % tot
-                else:
-                    tgt = (actual_idx + 1) % tot
-                self.wfile.write(struct.pack("<BBHI", 4, 0, tgt, 0))
+        with _active_stream_guard():
+            try:
+                self._send_stream_headers_and_meta(item, actual_idx, total_cnt, pipe_fps,
+                                                   1 if (want_audio and ff_audio_proc) else 0)
+                # Gui ngay Frame 0 da xac thuc!
+                self.wfile.write(struct.pack("<BBHI", 1, 0, 1, len(first_jpg)) + first_jpg)
                 self.wfile.flush()
-                log_event(f"[YT Stream] Web chuyen tap -> idx={tgt}")
-                return True
+                frames_sent = 1
+                total_bytes = len(first_jpg)
+                YT_FEED.update_preview(first_jpg, item["author"], item["title"],
+                                       f"YT-{pipe_fps}fps", pipe_fps, 1)
+                log_event(f"[YT LIVE] [{item.get('author','YT')}] {item['title'][:46]} ({target_w}x{target_h}, {pipe_fps}fps, f0={len(first_jpg)}B, audio={int(bool(ff_audio_proc))})")
 
-            while not switched:
-                if _check_yt_switch():
-                    switched = True
-                    break
-                chunk = proc.stdout.read(8192)
-                if chunk:
-                    buf.extend(chunk)
-                else:
-                    eof_pipe = True
-                for raw_jpg in _extract_jpegs_from_buf(buf):
+                frame_period = 1.0 / float(pipe_fps)
+                t0 = time.monotonic()
+                next_t = t0 + frame_period
+                start_seq = YT_FEED.remote_seq
+                eof_pipe = False
+
+                def _check_yt_switch() -> bool:
+                    if YT_FEED.remote_seq == start_seq:
+                        return False
+                    st = YT_FEED.get_remote_status()
+                    c = st.get("cmd")
+                    with YT_FEED.lock:
+                        cur_list = list(YT_FEED.items)
+                    tot = max(1, len(cur_list))
+                    if c == "jump":
+                        tgt = max(0, min(tot - 1, int(st.get("idx") or 0)))
+                    elif c == "prev":
+                        tgt = (actual_idx - 1) % tot
+                    else:
+                        tgt = (actual_idx + 1) % tot
+                    self.wfile.write(struct.pack("<BBHI", 4, 0, tgt, 0))
+                    self.wfile.flush()
+                    log_event(f"[YT Stream] Web chuyen tap -> idx={tgt}")
+                    return True
+
+                while not switched:
                     if _check_yt_switch():
                         switched = True
                         break
-                    jpg = cap_jpeg_bytes(raw_jpg, max_jpg)
-                    if not jpg:
-                        continue
-                    now = time.monotonic()
-                    if now < next_t:
-                        time.sleep(next_t - now)
-                    elapsed = time.monotonic() - t0
-                    prog_pm = max(0, min(1000, int((elapsed / dur_sec) * 1000.0)))
-                    out_buf = bytearray(struct.pack("<BBHI", 1, 0, prog_pm, len(jpg)))
-                    out_buf.extend(jpg)
-                    sent_a = 0
-                    while not audio_done and sent_a < 2:
-                        try:
-                            achunk = audio_q.get_nowait()
-                        except queue.Empty:
+                    chunk = proc.stdout.read(8192)
+                    if chunk:
+                        buf.extend(chunk)
+                    else:
+                        eof_pipe = True
+                    for raw_jpg in _extract_jpegs_from_buf(buf):
+                        if _check_yt_switch():
+                            switched = True
                             break
-                        if achunk is None:
-                            audio_done = True
-                            break
-                        out_buf.extend(struct.pack("<BBHI", 2, 0, prog_pm, len(achunk)))
-                        out_buf.extend(achunk)
-                        sent_a += 1
-                    self.wfile.write(out_buf)
-                    self.wfile.flush()
-                    frames_sent += 1
-                    total_bytes += len(jpg)
-                    if frames_sent == 1 or (frames_sent % 8 == 0):
-                        YT_FEED.update_preview(jpg, item["author"], item["title"],
-                                               f"YT-{pipe_fps}fps", pipe_fps, prog_pm)
-                    next_t = max(next_t + frame_period, time.monotonic() + frame_period * 0.65)
-                if eof_pipe:
-                    break
+                        jpg = cap_jpeg_bytes(raw_jpg, max_jpg)
+                        if not jpg:
+                            continue
+                        now = time.monotonic()
+                        if now < next_t:
+                            time.sleep(next_t - now)
+                        elapsed = time.monotonic() - t0
+                        prog_pm = max(0, min(1000, int((elapsed / dur_sec) * 1000.0)))
+                        out_buf = bytearray(struct.pack("<BBHI", 1, 0, prog_pm, len(jpg)))
+                        out_buf.extend(jpg)
+                        sent_a = 0
+                        while not audio_done and sent_a < 2:
+                            try:
+                                achunk = audio_q.get_nowait()
+                            except queue.Empty:
+                                break
+                            if achunk is None:
+                                audio_done = True
+                                break
+                            out_buf.extend(struct.pack("<BBHI", 2, 0, prog_pm, len(achunk)))
+                            out_buf.extend(achunk)
+                            sent_a += 1
+                        self.wfile.write(out_buf)
+                        self.wfile.flush()
+                        frames_sent += 1
+                        total_bytes += len(jpg)
+                        if frames_sent % 8 == 0:
+                            YT_FEED.update_preview(jpg, item["author"], item["title"],
+                                                   f"YT-{pipe_fps}fps", pipe_fps, prog_pm)
+                        next_t = max(next_t + frame_period, time.monotonic() + frame_period * 0.65)
+                    if eof_pipe:
+                        break
 
-            if not switched:
-                self.wfile.write(struct.pack("<BBHI", 3, 0, 1000, 0))
-                self.wfile.flush()
-                avg_b = total_bytes // max(1, frames_sent)
-                log_event(f"[YT XONG] {item['title'][:40]} ({frames_sent}f, avg={avg_b}B)")
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
-        except Exception as e:
-            log_event(f"[YT Stream] Loi: {e}")
-        finally:
-            stop_evt.set()
-            try:
-                proc.terminate()
-            except Exception:
+                if not switched:
+                    self.wfile.write(struct.pack("<BBHI", 3, 0, 1000, 0))
+                    self.wfile.flush()
+                    avg_b = total_bytes // max(1, frames_sent)
+                    log_event(f"[YT XONG] {item['title'][:40]} ({frames_sent}f, avg={avg_b}B)")
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
-            if ff_audio_proc is not None:
+            except Exception as e:
+                log_event(f"[YT Stream] Loi: {e}")
+            finally:
+                stop_evt.set()
                 try:
-                    ff_audio_proc.terminate()
+                    proc.terminate()
                 except Exception:
                     pass
-            YT_FEED.clear_now_playing()
+                if ff_audio_proc is not None:
+                    try:
+                        ff_audio_proc.terminate()
+                    except Exception:
+                        pass
+                YT_FEED.clear_now_playing()
 
     def _stream_video_turbo(self, item: dict, actual_idx: int, total_cnt: int, rot: int, fps: int):
         target_w, target_h = (240, 132) if int(rot) == 1 else (134, 238)
@@ -2682,37 +2899,38 @@ class TikTokHandler(BaseHTTPRequestHandler):
         cached_fps, cached_frames = load_avm5_pack(p_path)
         if cached_frames:
             use_fps = cached_fps if cached_fps > 0 else target_fps
-            self._enqueue_neighbors(item["id"], rot=rot, fps=target_fps, delay_s=0.0)
-            try:
-                self._send_stream_headers_and_meta(item, actual_idx, total_cnt, use_fps, 0)
-                avg_b = sum(len(x) for x in cached_frames) // max(1, len(cached_frames))
-                log_event(f"[Turbo HIT] [{item.get('region','VN')}] {item['author']} ({len(cached_frames)}f @ {use_fps}fps, avg={avg_b}B)")
-                frame_period = 1.0 / float(use_fps)
-                t0 = time.monotonic()
-                next_t = t0
-                start_seq = FEED.remote_seq
-                switched = False
-                n_frames = len(cached_frames)
-                for i, jpg in enumerate(cached_frames):
-                    if self._check_and_send_remote_switch(start_seq, item["id"]):
-                        switched = True
-                        break
-                    now = time.monotonic()
-                    if now < next_t:
-                        time.sleep(next_t - now)
-                    prog_pm = max(0, min(1000, int(((i + 1) / float(n_frames)) * 1000.0)))
-                    self.wfile.write(struct.pack("<BBHI", 1, 0, prog_pm, len(jpg)) + jpg)
-                    self.wfile.flush()
-                    if i == 0 or (i % 6 == 0):
-                        FEED.update_preview(jpg, item["author"], item["title"], f"PACK-{use_fps}fps", use_fps, prog_pm)
-                    next_t = max(next_t + frame_period, time.monotonic() + frame_period * 0.65)
-                if not switched:
-                    self.wfile.write(struct.pack("<BBHI", 3, 0, 1000, 0))
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
-            finally:
-                FEED.clear_now_playing()
+            self._enqueue_neighbors(item["id"], rot=rot, fps=target_fps, delay_s=4.0 if IS_LOW_CPU else 0.3)
+            with _active_stream_guard():
+                try:
+                    self._send_stream_headers_and_meta(item, actual_idx, total_cnt, use_fps, 0)
+                    avg_b = sum(len(x) for x in cached_frames) // max(1, len(cached_frames))
+                    log_event(f"[Turbo HIT] [{item.get('region','VN')}] {item['author']} ({len(cached_frames)}f @ {use_fps}fps, avg={avg_b}B)")
+                    frame_period = 1.0 / float(use_fps)
+                    t0 = time.monotonic()
+                    next_t = t0
+                    start_seq = FEED.remote_seq
+                    switched = False
+                    n_frames = len(cached_frames)
+                    for i, jpg in enumerate(cached_frames):
+                        if self._check_and_send_remote_switch(start_seq, item["id"]):
+                            switched = True
+                            break
+                        now = time.monotonic()
+                        if now < next_t:
+                            time.sleep(next_t - now)
+                        prog_pm = max(0, min(1000, int(((i + 1) / float(n_frames)) * 1000.0)))
+                        self.wfile.write(struct.pack("<BBHI", 1, 0, prog_pm, len(jpg)) + jpg)
+                        self.wfile.flush()
+                        if i == 0 or (i % 6 == 0):
+                            FEED.update_preview(jpg, item["author"], item["title"], f"PACK-{use_fps}fps", use_fps, prog_pm)
+                        next_t = max(next_t + frame_period, time.monotonic() + frame_period * 0.65)
+                    if not switched:
+                        self.wfile.write(struct.pack("<BBHI", 3, 0, 1000, 0))
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    FEED.clear_now_playing()
             return
 
         # 2) CACHE MISS: stream truc tiep qua 1 tien trinh ffmpeg MJPEG sieu nhe, dong thoi luu .avm5p cho lan sau!
@@ -2763,6 +2981,8 @@ class TikTokHandler(BaseHTTPRequestHandler):
             switched = False
             frames_sent = 0
             total_bytes = 0
+            _guard = _active_stream_guard()
+            _guard.__enter__()
             try:
                 self._send_stream_headers_and_meta(item, actual_idx, total_cnt, pipe_fps, 0)
                 log_event(f"[Turbo LIVE] [{item.get('region','VN')}] {item['author']} ({target_w}x{target_h}, {pipe_fps}fps, video-only)")
@@ -2823,6 +3043,7 @@ class TikTokHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 FEED.clear_now_playing()
+                _guard.__exit__(None, None, None)
             return
 
         # Fallback cuoi neu he thong khong co ffmpeg
@@ -2871,6 +3092,8 @@ class TikTokHandler(BaseHTTPRequestHandler):
                 while audio_q.empty() and (time.monotonic() - t_wait < 0.9):
                     time.sleep(0.01)
 
+        _sv_guard = _active_stream_guard()
+        _sv_guard.__enter__()
         try:
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -3032,6 +3255,7 @@ class TikTokHandler(BaseHTTPRequestHandler):
                     ff_proc.terminate()
                 except Exception:
                     pass
+            _sv_guard.__exit__(None, None, None)
 
 
 def udp_discovery_loop(http_port: int, stop_evt: threading.Event):
@@ -3332,13 +3556,14 @@ def prefetch_startup():
         for it in top3:
             enqueue_pack_job(it, rot=0, fps=16)
 
-    # Nap truoc bang tin Doraemon & resolve san 2 tap dau de mo YouTube tren M5 phat tuc thi!
+    # Nap truoc bang tin Doraemon POPS Kids & resolve san tap dau (tren PC IP VN)
     try:
         YT_FEED.get_feed("doraemon", force=True)
-        with YT_FEED.lock:
-            yt_top2 = [dict(it) for it in YT_FEED.items[:2]]
-        for it in yt_top2:
-            YT_FEED.resolve_media_urls(it, want_audio=False)
+        if not FEED.cloud_mode:
+            with YT_FEED.lock:
+                yt_top1 = [dict(it) for it in YT_FEED.items[:1]]
+            for it in yt_top1:
+                YT_FEED.resolve_media_urls(it, want_audio=False)
     except Exception as e:
         log_event(f"[YT Prefetch] Loi: {e}")
 
