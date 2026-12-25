@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: aloalo-tiktok-vn
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: SYNC_KEY
+        value: "m5yt-d2acfa82e501296e"

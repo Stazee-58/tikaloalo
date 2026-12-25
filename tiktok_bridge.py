@@ -1,0 +1,1945 @@
+#!/usr/bin/env python3
+"""
+aloalo OS — TikTok Bridge Server (Video 9:16 + Audio Dong Bo cho M5StickC Plus)
+================================================================================
+- Tu dong phat hien qua UDP (port 11439) — M5StickC Plus khong can go IP!
+- Stream video TikTok that 9:16 (135x240) hoac ngang (240x135) dang MJPEG + PCM 11025Hz
+  qua 1 ket noi HTTP nhi phan xen ke (protocol AVM5).
+- Web Remote UI tai http://<IP>:11438 de dan link TikTok bat ky, chon chu de, chuyen bai.
+- Ho tro tuy chon --tunnel de mo link Cloudflare HTTPS xem tu xa qua Wi-Fi bat ky.
+"""
+
+import argparse
+from collections import deque
+import json
+import os
+import queue
+import random
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import cv2
+import numpy as np
+import requests
+
+try:
+    import yt_dlp
+except Exception:
+    yt_dlp = None
+
+DEFAULT_HTTP_PORT = 11438
+DISCOVERY_PORT = 11439
+DISCOVERY_MAGIC = b"M5_TIKTOK_DISCOVER"
+DEFAULT_SYNC_KEY = "m5yt-d2acfa82e501296e"
+SYNC_KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote_sync.key")
+NTFY_BASE = "https://ntfy.sh"
+AUDIO_RATE = 11025
+PCM_CHUNK_SAMPLES = 1102  # ~100ms @ 11025Hz
+PCM_CHUNK_BYTES = PCM_CHUNK_SAMPLES * 2
+MAX_JPEG_BYTES = 10000    # Nam gon trong JPG_BUF_SIZE=10240B tren ESP32 (toi da do net!)
+MP4_CACHE_DIR = os.path.join(tempfile.gettempdir(), "aloalo_tiktok_cache")
+os.makedirs(MP4_CACHE_DIR, exist_ok=True)
+_CACHE_LOCK = threading.Lock()
+_LOG_LOCK = threading.Lock()
+_LOG_RING = deque(maxlen=120)
+_BOOT_TS = time.time()
+_SERVER_REF = {"httpd": None, "stop_evt": None}
+
+
+def log_event(msg: str):
+    ts = time.strftime("%H:%M:%S")
+    line = f"[{ts}] {msg}"
+    with _LOG_LOCK:
+        _LOG_RING.append(line)
+    try:
+        print(line, flush=True)
+    except Exception:
+        try:
+            print(line.encode("ascii", "replace").decode("ascii"), flush=True)
+        except Exception:
+            pass
+
+
+def get_recent_logs(limit: int = 80) -> list[str]:
+    with _LOG_LOCK:
+        items = list(_LOG_RING)
+    return items[-limit:]
+
+
+def detect_cloud_public_url(explicit_url: str = "") -> str:
+    """Tu dong nhan dien URL HTTPS khi chay tren Hugging Face Spaces / Render / Railway / Koyeb."""
+    if explicit_url and explicit_url.strip():
+        u = explicit_url.strip().rstrip("/")
+        return u if u.startswith("http") else f"https://{u}"
+    for env_k in ("PUBLIC_URL", "RENDER_EXTERNAL_URL"):
+        v = (os.environ.get(env_k) or "").strip().rstrip("/")
+        if v:
+            return v if v.startswith("http") else f"https://{v}"
+    for host_k in ("SPACE_HOST", "RAILWAY_PUBLIC_DOMAIN", "KOYEB_PUBLIC_DOMAIN"):
+        h = (os.environ.get(host_k) or "").strip().rstrip("/")
+        if h:
+            return h if h.startswith("http") else f"https://{h}"
+    return ""
+
+# Chan triet de ky tu nuoc ngoai (Nga, Thai, Myanmar, Han, Trung, Nhat, A Rap...)
+FOREIGN_SCRIPT_RE = re.compile(
+    r"[\u0400-\u04FF\u0590-\u06FF\u0900-\u097F\u0E00-\u0EFF\u1000-\u109F"
+    r"\u1100-\u11FF\u1780-\u17FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]"
+)
+VIET_DIACRITIC_RE = re.compile(
+    r"[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]",
+    re.IGNORECASE,
+)
+VN_HINT_WORDS = (
+    "vietnam", "viet nam", "xuhuong", "xu huong", "fypvn", "tiktokvn",
+    "nhacviet", "haihuoc", "saigon", "hanoi", "hcm", "lienquan", "vpop",
+    "monngon", "amthuc", "reviewdoan", "thucung", "congnghe",
+)
+
+# Danh sach challenge_id TikTok Viet Nam hang ty view cho tung chu de (100% Server VN)
+VN_TOPIC_CHALLENGES = {
+    "trending": [
+        ("1604496473403393", "xuhuong"),
+        ("1632235642364930", "xuhuongtiktok"),
+        ("1577435457136653", "tiktokvn"),
+        ("198118", "vietnam"),
+        ("1658965541920786", "fypvn"),
+    ],
+    "hai": [
+        ("57577487", "haihuoc"),
+        ("1596552433659906", "haivietnam"),
+    ],
+    "nhac": [
+        ("22184741", "nhacviet"),
+        ("1599189327859714", "nhachot"),
+    ],
+    "game": [
+        ("1592807407865858", "lienquanmobile"),
+        ("1612772083356674", "freefirevn"),
+    ],
+    "amthuc": [
+        ("1616799766431745", "amthucvietnam"),
+        ("1641304663775234", "reviewdoan"),
+    ],
+    "thucung": [
+        ("1591489335623682", "thucung"),
+        ("68612083", "meocute"),
+    ],
+    "congnghe": [
+        ("1607911407427585", "congnghe"),
+        ("1675021350903809", "reviewcongnghe"),
+    ],
+}
+
+# LUT tang nhe do bao hoa mau (+10%) de man IPS M5StickC Plus tuoi va sac net hon
+_CHROMA_LUT = np.clip((np.arange(256, dtype=np.float32) - 128.0) * 1.10 + 128.0, 0, 255).astype(np.uint8)
+_FAST_SHARP_KERNEL = np.array(
+    [[0.0, -0.45, 0.0], [-0.45, 2.8, -0.45], [0.0, -0.45, 0.0]], dtype=np.float32
+)
+IS_LOW_CPU = bool((os.environ.get("RENDER") or os.environ.get("LOW_CPU") or "").strip())
+
+_SF_444 = getattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444", None)
+_SF_422 = getattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_422", None)
+_SF_420 = getattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_420", None)
+_HAS_SF = hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR") and (_SF_444 is not None)
+_HAS_OPT = hasattr(cv2, "IMWRITE_JPEG_OPTIMIZE")
+
+# Thang do net HD tu dong: uu tien 4:4:4 (khong mo mau chu/mat), giam dan neu khung hinh qua phuc tap
+HD_JPEG_LADDER = [
+    (_SF_444, 84, "444-Q84"),
+    (_SF_444, 78, "444-Q78"),
+    (_SF_444, 72, "444-Q72"),
+    (_SF_422, 78, "422-Q78"),
+    (_SF_420, 78, "420-Q78"),
+    (_SF_420, 68, "420-Q68"),
+    (_SF_420, 56, "420-Q56"),
+    (_SF_420, 42, "420-Q42"),
+    (_SF_420, 28, "420-Q28"),
+]
+LITE_JPEG_LADDER = [
+    (_SF_420, 64, "420-Q64"),
+    (_SF_420, 54, "420-Q54"),
+    (_SF_420, 44, "420-Q44"),
+    (_SF_420, 34, "420-Q34"),
+    (_SF_420, 24, "420-Q24"),
+]
+
+
+def download_cached_mp4(item: dict) -> str:
+    """Tai nhanh file MP4 ve o tam de OpenCV + ffmpeg mo trong <50ms, khong bao gio lech tieng."""
+    vid_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(item.get("id") or "")) or str(abs(hash(item["play"])))
+    path = os.path.join(MP4_CACHE_DIR, f"{vid_id}.mp4")
+    if os.path.exists(path) and os.path.getsize(path) > 32 * 1024:
+        return path
+
+    tmp_path = path + ".part"
+    try:
+        r = requests.get(
+            item["play"],
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            stream=True,
+            timeout=(6, 12),
+        )
+        if r.status_code != 200:
+            r.close()
+            return ""
+        total = 0
+        with open(tmp_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=65536):
+                if chunk:
+                    f.write(chunk)
+                    total += len(chunk)
+                    if total > 25 * 1024 * 1024:  # gioi han 25MB
+                        break
+        r.close()
+        if total > 16 * 1024:
+            os.replace(tmp_path, path)
+            with _CACHE_LOCK:
+                files = [
+                    os.path.join(MP4_CACHE_DIR, fn)
+                    for fn in os.listdir(MP4_CACHE_DIR)
+                    if fn.endswith(".mp4")
+                ]
+                if len(files) > 5:
+                    files.sort(key=lambda p: os.path.getmtime(p))
+                    for old in files[:-5]:
+                        try:
+                            os.remove(old)
+                        except Exception:
+                            pass
+            return path
+    except Exception as e:
+        print(f"[Cache] Loi tai MP4: {e}")
+    try:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    except Exception:
+        pass
+    return ""
+
+TOPICS = [
+    ("trending", "Xu hướng VN", []),
+    ("hai",      "Hài hước",    ["hài", "hai", "funny", "cười", "cuoi", "meme", "troll", "bá đạo", "lầy"]),
+    ("nhac",     "Nhạc Hot",    ["nhạc", "nhac", "remix", "dance", "cover", "song", "music", "trend", "beat", "hat", "hát"]),
+    ("game",     "Game",        ["game", "lien quan", "liên quân", "free fire", "ff", "pubg", "minecraft", "roblox", "valorant", "esport"]),
+    ("amthuc",   "Ẩm thực",     ["ăn", "an", "món", "mon", "bếp", "bep", "food", "review", "nấu", "nau", "trà", "cafe", "phở", "bánh"]),
+    ("thucung",  "Thú cưng",    ["mèo", "meo", "chó", "cho", "cat", "dog", "pet", "boss", "cún", "cun", "cute", "dễ thương"]),
+    ("congnghe", "Công nghệ",   ["tech", "iphone", "ai", "pc", "laptop", "m5", "esp32", "robot", "xe", "oto", "dien thoai"]),
+]
+TOPIC_MAP = {k: (label, kws) for k, label, kws in TOPICS}
+
+
+def get_lan_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def find_ffmpeg() -> str:
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return ""
+
+
+FFMPEG_EXE = find_ffmpeg()
+
+
+def compact_text(text: str, max_chars: int = 88) -> str:
+    if not text:
+        return ""
+    s = re.sub(r"\s+", " ", str(text)).strip()
+    if len(s) > max_chars:
+        s = s[: max_chars - 1].rstrip() + "…"
+    return s
+
+
+def fmt_count(n: int) -> str:
+    n = int(n or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+class FeedManager:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.api_lock = threading.Lock()
+        self.last_api_ts = 0.0
+        self.topic_pools = {}    # topic -> list[item] (100% VN)
+        self.topic_ts = {}       # topic -> last fetch timestamp
+        self.topic_state = {}    # topic -> {"ch_idx": int, "cursor": int}
+        self.custom_items = []
+        self.items = []
+        self.topic = "trending"
+        self.sharp_mode = True   # Mac dinh BAT Sieu net HD 4:4:4!
+        self.remote_seq = 0
+        self.remote_cmd = ""
+        self.remote_idx = 0
+        self.last_m5_ts = 0.0
+        self.public_url = ""
+        self.edge_ip = ""
+        self.cloud_mode = False
+        self.sync_key = DEFAULT_SYNC_KEY
+        self.http_port = DEFAULT_HTTP_PORT
+        self.latest_frame_jpg = b""
+        self.latest_frame_ts = 0.0
+        self.now_playing = {
+            "active": False,
+            "author": "",
+            "title": "",
+            "mode": "444-Q78",
+            "kb": 0.0,
+            "fps": 14,
+            "prog": 0,
+            "ts": 0.0,
+        }
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        })
+
+    def _rate_limit(self):
+        gap = time.time() - self.last_api_ts
+        if gap < 1.2:
+            time.sleep(1.2 - gap)
+        self.last_api_ts = time.time()
+
+    def _parse_tikwm_item(self, it: dict, strict_vn: bool = True) -> dict | None:
+        if not isinstance(it, dict) or it.get("is_ad"):
+            return None
+        region = str(it.get("region") or "").strip().upper()
+        if strict_vn and region != "VN":
+            return None
+
+        play = it.get("play") or it.get("wmplay") or ""
+        if not play or not str(play).startswith("http"):
+            return None
+
+        author_obj = it.get("author") or {}
+        uid = str(author_obj.get("unique_id") or author_obj.get("nickname") or "tiktok")
+        nickname = str(author_obj.get("nickname") or "")
+        raw_title = str(it.get("title") or "")
+        check_blob = f"{raw_title} {nickname} {uid}"
+        if strict_vn and FOREIGN_SCRIPT_RE.search(check_blob):
+            return None
+
+        title = compact_text(raw_title, 88)
+        vid_id = str(it.get("video_id") or it.get("id") or "")
+        if not vid_id:
+            return None
+
+        low_blob = check_blob.lower()
+        vn_rank = 0
+        if VIET_DIACRITIC_RE.search(raw_title) or VIET_DIACRITIC_RE.search(nickname):
+            vn_rank += 3
+        if any(h in low_blob for h in VN_HINT_WORDS):
+            vn_rank += 2
+        if int(it.get("digg_count") or 0) >= 5000:
+            vn_rank += 1
+
+        return {
+            "id": vid_id,
+            "region": region or "VN",
+            "author": ("@" + uid.lstrip("@"))[:28],
+            "title": title,
+            "likes": int(it.get("digg_count") or 0),
+            "comments": int(it.get("comment_count") or 0),
+            "dur": int(it.get("duration") or 0),
+            "play": str(play),
+            "music": str(it.get("music") or ""),
+            "cover": str(it.get("cover") or ""),
+            "_vn_rank": vn_rank,
+        }
+
+    def _fetch_challenge_vn_locked(self, challenge_id: str, cursor: int = 0, count: int = 25) -> tuple[list, int, bool]:
+        self._rate_limit()
+        try:
+            r = self.session.get(
+                f"https://www.tikwm.com/api/challenge/posts?challenge_id={challenge_id}&count={count}&cursor={cursor}",
+                timeout=12,
+            )
+            if r.status_code == 200:
+                j = r.json()
+                data = j.get("data") or {}
+                vids = data.get("videos") or []
+                vn_items = []
+                for raw in vids:
+                    parsed = self._parse_tikwm_item(raw, strict_vn=True)
+                    if parsed:
+                        vn_items.append(parsed)
+                nxt_cur = int(data.get("cursor") or (cursor + count))
+                has_more = bool(data.get("hasMore"))
+                return vn_items, nxt_cur, has_more
+        except Exception as e:
+            print(f"[Feed VN] Loi challenge {challenge_id}: {e}")
+        return [], cursor + count, False
+
+    def _fetch_feedlist_vn_locked(self, count: int = 30) -> list:
+        self._rate_limit()
+        vn_items = []
+        try:
+            r = self.session.get(
+                f"https://www.tikwm.com/api/feed/list?region=VN&count={count}",
+                timeout=12,
+            )
+            if r.status_code == 200:
+                data = r.json().get("data") or []
+                if isinstance(data, list):
+                    for raw in data:
+                        parsed = self._parse_tikwm_item(raw, strict_vn=True)
+                        if parsed:
+                            vn_items.append(parsed)
+        except Exception as e:
+            print(f"[Feed VN] Loi feed/list VN: {e}")
+        return vn_items
+
+    def _fetch_topic_vn(self, topic: str, force: bool = False, more: bool = False):
+        if topic not in TOPIC_MAP:
+            topic = "trending"
+        cur_pool = self.topic_pools.get(topic) or []
+        cur_ts = self.topic_ts.get(topic, 0.0)
+        if not more and not force and cur_pool and (time.time() - cur_ts < 180.0):
+            return
+
+        with self.api_lock:
+            cur_pool = self.topic_pools.get(topic) or []
+            cur_ts = self.topic_ts.get(topic, 0.0)
+            if not more and cur_pool and (time.time() - cur_ts < (5.0 if force else 180.0)):
+                return
+
+            ch_list = VN_TOPIC_CHALLENGES.get(topic) or VN_TOPIC_CHALLENGES["trending"]
+            st = self.topic_state.setdefault(topic, {"ch_idx": 0, "cursor": 0})
+
+            if force and not more and cur_pool:
+                # Bam lam moi -> xoay sang hashtag VN tiep theo de xem video VN moi tinh!
+                st["ch_idx"] = (st["ch_idx"] + 1) % len(ch_list)
+                st["cursor"] = 0
+
+            existing = list(cur_pool) if more else []
+            seen = {it["id"] for it in existing}
+            collected = []
+            target_new = 8 if more else 12
+            max_calls = 2 if more else 3
+
+            for _ in range(max_calls):
+                if len(collected) >= target_new:
+                    break
+                cid, cname = ch_list[st["ch_idx"] % len(ch_list)]
+                batch, nxt_cur, has_more = self._fetch_challenge_vn_locked(cid, cursor=st["cursor"], count=25)
+                added_here = 0
+                for it in batch:
+                    if it["id"] not in seen:
+                        seen.add(it["id"])
+                        collected.append(it)
+                        added_here += 1
+                if has_more and added_here > 0:
+                    st["cursor"] = nxt_cur
+                else:
+                    st["ch_idx"] = (st["ch_idx"] + 1) % len(ch_list)
+                    st["cursor"] = 0
+
+            # Neu challenge van it video VN -> bo sung tu feed/list?region=VN (van loc cung 100% VN!)
+            if len(collected) < 4:
+                for it in self._fetch_feedlist_vn_locked(count=30):
+                    if it["id"] not in seen:
+                        seen.add(it["id"])
+                        collected.append(it)
+
+            if collected:
+                # Uu tien video co dau tieng Viet / hashtag VN ro rang len dau, giu su da dang
+                collected.sort(key=lambda x: (x.get("_vn_rank", 0), x.get("likes", 0)), reverse=True)
+                # Xao tron nhe top 8 de moi lan mo khong lap y het 1 video
+                if not more and len(collected) >= 6:
+                    head = collected[:6]
+                    random.shuffle(head)
+                    collected = head + collected[6:]
+
+                merged = (existing + collected)[-60:]
+                self.topic_pools[topic] = merged
+                self.topic_ts[topic] = time.time()
+                log_event(
+                    f"[Feed VN 100%] chu de={topic}: +{len(collected)} video VN thuan "
+                    f"(tong={len(merged)}, 0 video nuoc ngoai)"
+                )
+            elif not existing:
+                log_event(f"[Feed VN 100%] Canh bao: chua lay duoc video VN cho chu de={topic}")
+
+    def _build_topic_list(self, topic: str, query: str = "", force: bool = False, more: bool = False):
+        if topic not in TOPIC_MAP:
+            topic = "trending"
+        self._fetch_topic_vn(topic, force=force, more=more)
+
+        pool = list(self.custom_items) + list(self.topic_pools.get(topic) or [])
+        q_low = (query or "").strip().lower()
+        if q_low:
+            tokens = [t for t in q_low.split() if t]
+            matched = [
+                it for it in pool
+                if any(tok in (it["title"] + " " + it["author"]).lower() for tok in tokens)
+            ]
+            selected = matched if matched else pool
+        else:
+            selected = pool
+
+        with self.lock:
+            self.topic = topic
+            self.items = selected[:45]
+
+    def get_feed(self, topic: str = "", query: str = "", force: bool = False, more: bool = False) -> dict:
+        target_topic = topic or self.topic or "trending"
+        need_build = more or force or (target_topic != self.topic) or bool(query) or (not self.items)
+        if need_build:
+            self._build_topic_list(target_topic, query, force=force, more=more)
+
+        with self.lock:
+            public_items = []
+            for idx, it in enumerate(self.items):
+                public_items.append({
+                    "idx": idx,
+                    "id": it["id"],
+                    "region": it.get("region", "VN"),
+                    "author": it["author"],
+                    "title": it["title"],
+                    "likes": it["likes"],
+                    "comments": it["comments"],
+                    "dur": it["dur"],
+                })
+            return {
+                "ok": True,
+                "region": "VN",
+                "sharp": self.sharp_mode,
+                "topic": self.topic,
+                "topicLabel": TOPIC_MAP.get(self.topic, ("Xu hướng VN", []))[0],
+                "audio": bool(FFMPEG_EXE),
+                "seq": self.remote_seq,
+                "items": public_items,
+            }
+
+    def get_item(self, idx: int) -> dict | None:
+        with self.lock:
+            if not self.items:
+                return None
+            idx = max(0, min(len(self.items) - 1, int(idx)))
+            return dict(self.items[idx])
+
+    def resolve_url_and_enqueue(self, url: str) -> tuple[bool, str, dict | None]:
+        url = (url or "").strip()
+        if not url.startswith("http"):
+            return False, "Link khong hop le (phai bat dau bang http/https)", None
+
+        parsed = None
+        # 1. Uu tien TikWM API (nhanh nhat cho TikTok)
+        if "tiktok.com" in url.lower():
+            try:
+                with self.api_lock:
+                    self._rate_limit()
+                    r = self.session.get(
+                        "https://www.tikwm.com/api/?url=" + urllib.parse.quote(url, safe=""),
+                        timeout=12,
+                    )
+                if r.status_code == 200:
+                    data = r.json().get("data")
+                    if isinstance(data, dict):
+                        parsed = self._parse_tikwm_item(data, strict_vn=False)
+            except Exception as e:
+                print(f"[Resolve] TikWM err: {e}")
+
+        # 2. Fallback yt-dlp cho moi link video ngan khac
+        if not parsed and yt_dlp is not None:
+            try:
+                opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "noplaylist": True,
+                    "format": "mp4/best[ext=mp4]/best",
+                }
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                if info and info.get("url"):
+                    parsed = {
+                        "id": str(info.get("id") or int(time.time())),
+                        "author": ("@" + str(info.get("uploader") or info.get("channel") or "video").replace(" ", ""))[:28],
+                        "title": compact_text(info.get("title") or "Video TikTok", 88),
+                        "likes": int(info.get("like_count") or 0),
+                        "comments": int(info.get("comment_count") or 0),
+                        "dur": int(info.get("duration") or 0),
+                        "play": str(info["url"]),
+                        "music": "",
+                        "cover": str(info.get("thumbnail") or ""),
+                    }
+            except Exception as e:
+                print(f"[Resolve] yt-dlp err: {e}")
+
+        if not parsed:
+            return False, "Khong lay duoc luong video tu link nay", None
+
+        with self.lock:
+            self.custom_items = [parsed] + [c for c in self.custom_items if c["id"] != parsed["id"]][:4]
+            self.items = [parsed] + [it for it in self.items if it["id"] != parsed["id"]][:19]
+            self.remote_seq += 1
+            self.remote_cmd = "jump"
+            self.remote_idx = 0
+        print(f"[Remote] Da them video: {parsed['author']} - {parsed['title']}")
+        return True, "Da gui video len man hinh M5StickC Plus!", parsed
+
+    def set_remote_cmd(self, cmd: str, idx: int = 0):
+        with self.lock:
+            self.remote_seq += 1
+            self.remote_cmd = cmd
+            self.remote_idx = int(idx)
+
+    def get_remote_status(self) -> dict:
+        now = time.time()
+        with self.lock:
+            np_info = dict(self.now_playing)
+            np_age = now - float(np_info.get("ts") or 0.0)
+            np_info["active"] = bool(np_info.get("active") and np_age < 6.0)
+            np_info["hasPreview"] = bool(self.latest_frame_jpg and (now - self.latest_frame_ts) < 20.0)
+            return {
+                "seq": self.remote_seq,
+                "cmd": self.remote_cmd,
+                "idx": self.remote_idx,
+                "topic": self.topic,
+                "region": "VN",
+                "sharp": self.sharp_mode,
+                "audio": bool(FFMPEG_EXE),
+                "cloudMode": self.cloud_mode,
+                "syncKey": self.sync_key,
+                "m5Online": (now - self.last_m5_ts) < 25.0,
+                "publicUrl": self.public_url,
+                "lanUrl": "" if self.cloud_mode else f"http://{get_lan_ip()}:{self.http_port}",
+                "nowPlaying": np_info,
+                "uptimeSec": int(now - _BOOT_TS),
+                "version": "3.0-WEB-CLOUD-VN-HD",
+            }
+
+    def update_preview(self, jpg_bytes: bytes, author: str, title: str,
+                       mode_tag: str, fps: int, prog_pm: int):
+        now = time.time()
+        with self.lock:
+            self.latest_frame_jpg = jpg_bytes
+            self.latest_frame_ts = now
+            self.last_m5_ts = now
+            self.now_playing = {
+                "active": True,
+                "author": author,
+                "title": title,
+                "mode": mode_tag,
+                "kb": round(len(jpg_bytes) / 1024.0, 1),
+                "fps": int(fps),
+                "prog": int(prog_pm),
+                "ts": now,
+            }
+
+    def clear_now_playing(self):
+        with self.lock:
+            self.now_playing["active"] = False
+
+    def set_sharp_mode(self, on: bool):
+        with self.lock:
+            self.sharp_mode = bool(on)
+        log_event(f"[Video] Che do do net: {'SIEU NET HD (4:4:4)' if self.sharp_mode else 'TIEU CHUAN NHE (4:2:0)'}")
+
+    def mark_m5_seen(self):
+        with self.lock:
+            self.last_m5_ts = time.time()
+
+
+FEED = FeedManager()
+
+
+def crop_and_enhance(frame: np.ndarray, target_w: int, target_h: int,
+                     clahe=None, sharp_mode: bool = True) -> np.ndarray:
+    fh, fw = frame.shape[:2]
+    target_ar = target_w / float(target_h)
+    src_ar = fw / float(fh)
+    if src_ar > target_ar:
+        new_w = max(1, int(fh * target_ar))
+        x0 = (fw - new_w) // 2
+        crop = frame[:, x0: x0 + new_w]
+    else:
+        new_h = max(1, int(fw / target_ar))
+        y0 = (fh - new_h) // 2
+        crop = frame[y0: y0 + new_h, :]
+
+    interp = cv2.INTER_AREA if (crop.shape[1] > target_w * 1.5) else cv2.INTER_LANCZOS4
+    img = cv2.resize(crop, (target_w, target_h), interpolation=interp)
+    if not sharp_mode:
+        return img
+
+    if IS_LOW_CPU:
+        # Render Free (0.1 vCPU): loc net 1-pass cuc nhanh (<1ms) van giu hinh sac net
+        return cv2.filter2D(img, -1, _FAST_SHARP_KERNEL)
+
+    # Tang do net tren kenh do sang Y (Unsharp Mask + CLAHE nhe) + mau sac tuoi cho IPS M5
+    ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
+    y, cr, cb = cv2.split(ycrcb)
+    blur = cv2.GaussianBlur(y, (3, 3), 0.85)
+    y_sharp = cv2.addWeighted(y, 1.55, blur, -0.55, 0)
+    if clahe is not None:
+        y_clahe = clahe.apply(y_sharp)
+        y_out = cv2.addWeighted(y_sharp, 0.74, y_clahe, 0.26, 0)
+    else:
+        y_out = y_sharp
+    cr_out = cv2.LUT(cr, _CHROMA_LUT)
+    cb_out = cv2.LUT(cb, _CHROMA_LUT)
+    return cv2.cvtColor(cv2.merge((y_out, cr_out, cb_out)), cv2.COLOR_YCrCb2BGR)
+
+
+class AdaptiveJpegEncoder:
+    """Ma hoa JPEG toi uu do net (uu tien 4:4:4 + Huffman toi uu) luon <= MAX_JPEG_BYTES."""
+
+    def __init__(self, sharp_mode: bool = True, max_bytes: int = MAX_JPEG_BYTES):
+        self.sharp_mode = sharp_mode
+        self.ladder = HD_JPEG_LADDER if sharp_mode else LITE_JPEG_LADDER
+        self.max_bytes = max_bytes if sharp_mode else min(max_bytes, 6800)
+        # Bat dau o muc 4:4:4 Q78 (~9KB) de 90% khung thanh cong ngay lan encode dau tien
+        self.level = 1 if (sharp_mode and len(self.ladder) > 1) else 0
+        self.headroom_streak = 0
+        self.last_tag = self.ladder[self.level][2]
+
+    def _encode_once(self, img: np.ndarray, sf, quality: int) -> bytes:
+        params = [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)]
+        if _HAS_OPT and not IS_LOW_CPU:
+            params += [int(cv2.IMWRITE_JPEG_OPTIMIZE), 1]
+        if _HAS_SF and sf is not None:
+            params += [int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR), int(sf)]
+        ok, buf = cv2.imencode(".jpg", img, params)
+        return buf.tobytes() if ok else b""
+
+    def encode(self, img: np.ndarray) -> bytes:
+        idx = self.level
+        last_idx = len(self.ladder) - 1
+        data = b""
+        while True:
+            sf, q, tag = self.ladder[idx]
+            data = self._encode_once(img, sf, q)
+            if not data:
+                return b""
+            if len(data) <= self.max_bytes or idx >= last_idx:
+                self.level = idx
+                self.last_tag = tag
+                break
+            idx += 1
+            self.headroom_streak = 0
+
+        # Neu nhieu khung lien tiep con du dung luong -> tu tang len nac net hon (toi da 4:4:4 Q84)
+        if len(data) < int(self.max_bytes * 0.80) and self.level > 0:
+            self.headroom_streak += 1
+            if self.headroom_streak >= 3:
+                self.level -= 1
+                self.headroom_streak = 0
+        else:
+            self.headroom_streak = 0
+        return data
+
+
+def start_ffmpeg_audio_reader(src_path_or_url: str, stop_evt: threading.Event, audio_q: queue.Queue):
+    if not FFMPEG_EXE:
+        return None
+    is_local = os.path.exists(src_path_or_url)
+    cmd = [FFMPEG_EXE, "-hide_banner", "-loglevel", "error"]
+    if not is_local:
+        cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
+    cmd += [
+        "-i", src_path_or_url,
+        "-vn",
+        "-ac", "1",
+        "-ar", str(AUDIO_RATE),
+        "-f", "s16le",
+        "pipe:1",
+    ]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=PCM_CHUNK_BYTES * 2,
+            creationflags=creationflags,
+        )
+    except Exception as e:
+        print(f"[Audio] Khong mo duoc ffmpeg: {e}")
+        return None
+
+    def reader():
+        try:
+            while not stop_evt.is_set():
+                chunk = proc.stdout.read(PCM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                # Dam bao chan 2 byte (int16)
+                if len(chunk) & 1:
+                    chunk = chunk[:-1]
+                if not chunk:
+                    continue
+                while not stop_evt.is_set():
+                    try:
+                        audio_q.put(chunk, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                audio_q.put(None, timeout=0.05)
+            except Exception:
+                pass
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    return proc
+
+
+WEB_REMOTE_HTML = """<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>aloalo OS — TikTok Web Dashboard (VN HD)</title>
+<style>
+  :root{
+    --bg:#06070d;
+    --glass:rgba(19,22,36,.72);
+    --glass-hi:rgba(255,255,255,.07);
+    --line:rgba(255,255,255,.11);
+    --cyan:#25f4ee;
+    --rose:#fe2c55;
+    --mint:#34d399;
+    --amber:#fbbf24;
+    --txt:#f6f8ff;
+    --mut:#9aa7c0;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;padding:18px 14px 36px;
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",Roboto,sans-serif;
+    background:
+      radial-gradient(circle at 10% 6%,rgba(37,244,238,.16) 0,transparent 38%),
+      radial-gradient(circle at 88% 12%,rgba(254,44,85,.18) 0,transparent 42%),
+      radial-gradient(circle at 50% 100%,rgba(59,130,246,.12) 0,transparent 50%),
+      var(--bg);
+    color:var(--txt);min-height:100vh;
+  }
+  .wrap{max-width:1040px;margin:0 auto}
+  .topbar{
+    display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+    margin-bottom:16px;padding:14px 16px;border-radius:20px;
+    background:var(--glass);border:1px solid var(--line);
+    backdrop-filter:blur(22px) saturate(150%);
+    box-shadow:0 12px 36px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.12);
+  }
+  .brand{display:flex;align-items:center;gap:12px}
+  .logo{
+    width:44px;height:44px;border-radius:14px;background:#07070c;
+    border:1px solid rgba(255,255,255,.18);display:grid;place-items:center;
+    font-weight:900;font-size:22px;text-shadow:-2px 0 var(--cyan),2px 0 var(--rose);
+    box-shadow:0 0 24px rgba(254,44,85,.22);
+  }
+  h1{margin:0;font-size:19px;letter-spacing:-.2px}
+  .sub{font-size:12px;color:var(--mut);line-height:1.45}
+  .pills{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .pill{
+    font-size:11px;font-weight:700;padding:5px 10px;border-radius:999px;
+    background:var(--glass-hi);border:1px solid var(--line);color:var(--txt);
+    display:inline-flex;align-items:center;gap:5px;
+  }
+  .pill.cloud{background:rgba(37,244,238,.14);border-color:rgba(37,244,238,.38);color:#aefcf9}
+  .pill.on{background:rgba(52,211,153,.15);border-color:rgba(52,211,153,.4);color:#86efac}
+  .pill.wait{background:rgba(251,191,36,.14);border-color:rgba(251,191,36,.35);color:#fde68a}
+  .grid{display:grid;grid-template-columns:360px 1fr;gap:14px;align-items:start}
+  @media(max-width:860px){.grid{grid-template-columns:1fr}}
+  .card{
+    background:var(--glass);border:1px solid var(--line);border-radius:20px;
+    padding:15px;margin-bottom:14px;
+    backdrop-filter:blur(20px) saturate(145%);
+    box-shadow:0 12px 32px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.10);
+  }
+  .card-title{
+    font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.7px;
+    color:var(--mut);margin:0 0 10px;display:flex;justify-content:space-between;align-items:center;
+  }
+  .m5-stage{display:flex;gap:14px;align-items:center}
+  .m5-bezel{
+    width:116px;height:206px;flex-shrink:0;border-radius:18px;padding:6px;
+    background:linear-gradient(160deg,#2c3044,#10121c);
+    border:1px solid rgba(255,255,255,.22);
+    box-shadow:0 14px 30px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.22);
+    position:relative;overflow:hidden;
+  }
+  .m5-screen{
+    width:100%;height:100%;border-radius:12px;background:#07080f;
+    overflow:hidden;position:relative;display:grid;place-items:center;
+  }
+  .m5-screen img{width:100%;height:100%;object-fit:cover;display:none}
+  .m5-idle{text-align:center;padding:10px;font-size:11px;color:var(--mut)}
+  .m5-idle .note{font-size:28px;margin-bottom:6px;text-shadow:-2px 0 var(--cyan),2px 0 var(--rose)}
+  .m5-prog{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(255,255,255,.16)}
+  .m5-prog>i{display:block;height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--rose));transition:width .4s}
+  .m5-info{flex:1;min-width:0}
+  .np-author{font-size:14px;font-weight:800;color:var(--cyan);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .np-title{font-size:12px;color:#e4ebfa;margin-top:4px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+  .np-meta{font-size:11px;color:var(--mut);margin-top:8px}
+  input{
+    width:100%;padding:11px 13px;border-radius:12px;
+    border:1px solid rgba(255,255,255,.14);background:rgba(7,9,16,.75);
+    color:#fff;font-size:13px;outline:none;transition:border-color .2s;
+  }
+  input:focus{border-color:var(--cyan)}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  button{
+    border:1px solid rgba(255,255,255,.12);border-radius:12px;padding:9px 13px;
+    font-weight:700;cursor:pointer;font-size:12.5px;color:#fff;
+    background:rgba(255,255,255,.08);transition:transform .12s,filter .15s,background .15s;
+  }
+  button:hover{filter:brightness(1.12)}
+  button:active{transform:scale(.97)}
+  button.primary{background:linear-gradient(135deg,var(--rose),#ff5777);border-color:transparent;box-shadow:0 6px 20px rgba(254,44,85,.32)}
+  button.cyan{background:linear-gradient(135deg,#0891b2,#25f4ee);color:#041317;border-color:transparent}
+  button.danger{background:rgba(239,68,68,.18);border-color:rgba(239,68,68,.42);color:#fecaca}
+  button.chip{padding:7px 12px;border-radius:999px;font-weight:600;font-size:12px;background:rgba(255,255,255,.05)}
+  button.chip.on{background:var(--rose);border-color:var(--rose);box-shadow:0 4px 14px rgba(254,44,85,.35)}
+  .link-box{
+    display:flex;gap:8px;align-items:center;padding:8px 10px;border-radius:12px;
+    background:rgba(7,9,16,.7);border:1px solid rgba(255,255,255,.1);margin-top:6px;
+  }
+  .link-box code{flex:1;font-size:11.5px;color:var(--cyan);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .qr-wrap{display:flex;gap:12px;align-items:center;margin-top:10px}
+  .qr-img{width:84px;height:84px;border-radius:10px;background:#fff;padding:4px;display:none}
+  .feed-head{display:flex;gap:8px;align-items:center;margin-bottom:10px}
+  .item{
+    display:flex;justify-content:space-between;align-items:center;gap:10px;
+    padding:10px 4px;border-bottom:1px solid rgba(255,255,255,.07);
+  }
+  .item:last-child{border-bottom:0}
+  .it-t{font-size:13px;line-height:1.38}
+  .it-m{font-size:11px;color:var(--mut);margin-top:3px}
+  #msg{font-size:12px;color:var(--cyan);margin-top:9px;min-height:16px}
+  .logs{
+    font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;
+    background:rgba(5,7,12,.82);border:1px solid rgba(255,255,255,.09);border-radius:12px;
+    padding:10px;max-height:190px;overflow:auto;white-space:pre-wrap;color:#b8c7e0;line-height:1.45;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo">♪</div>
+      <div>
+        <h1>aloalo OS • TikTok Web Dashboard</h1>
+        <div class="sub">Server Việt Nam 100% (VN) • Siêu Nét HD 4:4:4 • Điều khiển & Lướt từ xa</div>
+      </div>
+    </div>
+    <div class="pills">
+      <span id="p_mode" class="pill cloud">⏳ Đang kết nối...</span>
+      <span id="p_m5" class="pill wait">🟡 Chờ M5 mở TikTok</span>
+      <span class="pill">🇻🇳 VN 100%</span>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div>
+      <div class="card">
+        <div class="card-title">
+          <span>Màn hình M5StickC Plus</span>
+          <span id="np_badge" style="color:var(--cyan)">Sẵn sàng</span>
+        </div>
+        <div class="m5-stage">
+          <div class="m5-bezel">
+            <div class="m5-screen">
+              <img id="preview_img" alt="M5 Live">
+              <div id="preview_idle" class="m5-idle">
+                <div class="note">♪</div>
+                Mở mục <b>TikTok</b> trên M5 hoặc bấm <b>▶ Phát</b>
+              </div>
+              <div class="m5-prog"><i id="np_prog"></i></div>
+            </div>
+          </div>
+          <div class="m5-info">
+            <div id="np_author" class="np-author">aloalo TikTok</div>
+            <div id="np_title" class="np-title">Chờ M5 kết nối để xem trước trực tiếp khung hình đang chiếu trên đồng hồ M5.</div>
+            <div id="np_meta" class="np-meta">HD 4:4:4 • 11025Hz Audio</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Điều khiển nhanh M5</span></div>
+        <input id="url" placeholder="Dán link TikTok bất kỳ (hoặc để trống và bấm Phát)">
+        <div class="row">
+          <button class="primary" style="flex:1" onclick="sendOrPlay()">▶ PHÁT NGAY LÊN M5</button>
+        </div>
+        <div class="row">
+          <button onclick="cmd('prev')">⏮ Trước</button>
+          <button onclick="cmd('next')">⏭ Tiếp</button>
+          <button id="btn_sharp" class="cyan" onclick="toggleSharp()">✨ HD 4:4:4: BẬT</button>
+        </div>
+        <div class="row">
+          <button onclick="forceSync()">📡 Đồng bộ M5</button>
+          <button onclick="loadFeed(curTopic,0,1)">🔄 Tải thêm VN</button>
+          <button id="btn_stop" class="danger" style="display:none" onclick="stopServer()">⏹ Tắt máy chủ</button>
+        </div>
+        <div class="sub" style="margin-top:9px">Trên M5: <b>Dưới</b> lướt tiếp • <b>Trên</b> quay lại • <b>Giữa</b> dừng / 2× thả tim • <b>Giữ Giữa</b> tắt tiếng.</div>
+        <div id="msg"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Link từ xa & Điện thoại</span><span id="sync_key_lbl"></span></div>
+        <div class="link-box">
+          <code id="remote_url">Đang khởi tạo link HTTPS từ xa...</code>
+          <button style="padding:5px 9px;font-size:11px" onclick="copyRemote()">Copy</button>
+        </div>
+        <div class="qr-wrap">
+          <img id="qr_img" class="qr-img" alt="QR Remote">
+          <div class="sub" id="remote_hint">Quét mã QR bằng điện thoại để mở trang điều khiển này từ bất kỳ đâu (Wi-Fi / 4G). M5 tự động nhận link, không cần nhập tay!</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Nhật ký máy chủ</span>
+          <button style="padding:4px 9px;font-size:11px" onclick="toggleLogs()" id="btn_log_toggle">Ẩn/Hiện</button>
+        </div>
+        <div id="logs_box" class="logs">Đang tải log...</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Bảng tin TikTok Việt Nam</span>
+        <span id="feed_cnt" style="color:var(--cyan)">0 video</span>
+      </div>
+      <div class="feed-head">
+        <input id="q" placeholder="Tìm nhanh trong danh sách VN..." oninput="filterLocal()">
+        <button style="white-space:nowrap" onclick="loadFeed(curTopic,0,0,1)">↻ Đổi mới</button>
+      </div>
+      <div class="row" id="chips" style="margin-top:0"></div>
+      <div id="list" style="margin-top:10px"></div>
+    </div>
+  </div>
+</div>
+<script>
+const TOPICS=[['trending','Xu hướng VN'],['hai','Hài hước'],['nhac','Nhạc Hot'],['game','Game'],['amthuc','Ẩm thực'],['thucung','Thú cưng'],['congnghe','Công nghệ']];
+let curTopic='trending';
+let sharpOn=true;
+let curItems=[];
+let curRemoteUrl='';
+let logsVisible=true;
+let previewActive=false;
+
+function renderSharpBtn(){
+  const b=document.getElementById('btn_sharp');
+  if(!b)return;
+  b.textContent=sharpOn?'✨ HD 4:4:4: BẬT':'⚡ Tiêu chuẩn nhẹ';
+  b.className=sharpOn?'cyan':'';
+}
+async function toggleSharp(){
+  sharpOn=!sharpOn; renderSharpBtn();
+  await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:'sharp',on:sharpOn})});
+  setMsg(sharpOn?'Đã bật Video Siêu nét HD 4:4:4!':'Đã chuyển sang chế độ nhẹ tiết kiệm mạng');
+}
+function renderChips(){
+  document.getElementById('chips').innerHTML=TOPICS.map(([k,l])=>
+    `<button class="chip ${k===curTopic?'on':''}" onclick="loadFeed('${k}',1)">${l}</button>`
+  ).join('');
+}
+function renderList(items){
+  const list=document.getElementById('list');
+  document.getElementById('feed_cnt').textContent=(items.length)+' video VN';
+  if(!items.length){list.innerHTML='<div class="sub">Không có video phù hợp.</div>';return;}
+  list.innerHTML=items.map(it=>
+    `<div class="item"><div><div class="it-t"><b>${esc(it.author)}</b> ${esc(it.title)}</div><div class="it-m">🇻🇳 ${esc(it.region||'VN')} • ❤ ${fmt(it.likes)} • 💬 ${fmt(it.comments)} • ${it.dur}s</div></div><button class="cyan" onclick="cmd('jump',${it.idx})">▶ Phát</button></div>`
+  ).join('');
+}
+function filterLocal(){
+  const q=(document.getElementById('q').value||'').trim().toLowerCase();
+  if(!q){renderList(curItems);return;}
+  renderList(curItems.filter(it=>(it.author+' '+it.title).toLowerCase().includes(q)));
+}
+async function loadFeed(topic,push,more=0,refresh=0){
+  curTopic=topic; renderChips();
+  const list=document.getElementById('list');
+  if(!more) list.innerHTML='<div class="sub">Đang tải danh sách TikTok Việt Nam...</div>';
+  const r=await fetch('/api/feed?topic='+encodeURIComponent(topic)+(more?'&more=1':'')+(refresh?'&refresh=1':''));
+  const d=await r.json();
+  curItems=d.items||[];
+  filterLocal();
+  if(push) setMsg('Đã chọn chủ đề '+d.topicLabel+' (100% VN) — bấm ▶ Phát để xem ngay!');
+  if(more) setMsg('Đã nạp thêm video Việt Nam mới ('+curItems.length+' video)!');
+}
+async function refreshStatus(){
+  try{
+    const r=await fetch('/api/remote'); const s=await r.json();
+    sharpOn=(s.sharp!==false); renderSharpBtn();
+    const pm=document.getElementById('p_mode');
+    pm.textContent=s.cloudMode?'☁️ CLOUD 24/7':'💻 PC WEB DASHBOARD';
+    const p5=document.getElementById('p_m5');
+    p5.textContent=s.m5Online?'🟢 M5 đang kết nối':'🟡 Chờ M5 mở TikTok';
+    p5.className='pill '+(s.m5Online?'on':'wait');
+    document.getElementById('btn_stop').style.display=s.cloudMode?'none':'inline-block';
+    document.getElementById('sync_key_lbl').textContent=s.syncKey||'';
+
+    const bestUrl=s.publicUrl||window.location.origin||s.lanUrl||'';
+    if(bestUrl && bestUrl!==curRemoteUrl){
+      curRemoteUrl=bestUrl;
+      document.getElementById('remote_url').textContent=bestUrl;
+      if(bestUrl.startsWith('http')){
+        const qr=document.getElementById('qr_img');
+        qr.src='https://api.qrserver.com/v1/create-qr-code/?size=160x160&data='+encodeURIComponent(bestUrl);
+        qr.style.display='block';
+      }
+    }
+    const np=s.nowPlaying||{};
+    previewActive=Boolean(np.active||np.hasPreview);
+    if(np.author){
+      document.getElementById('np_author').textContent=np.author;
+      document.getElementById('np_title').textContent=np.title||'Video TikTok Việt Nam';
+      document.getElementById('np_meta').textContent=(np.mode||'HD')+' • '+(np.kb||0)+' KB/khung • '+(np.fps||14)+' fps';
+      document.getElementById('np_badge').textContent=np.active?'🔴 ĐANG CHIẾU':'⏸ TẠM DỪNG';
+      document.getElementById('np_prog').style.width=Math.min(100,Math.round((np.prog||0)/10))+'%';
+    }
+  }catch(e){}
+}
+function refreshPreview(){
+  if(!previewActive) return;
+  const img=document.getElementById('preview_img');
+  const idle=document.getElementById('preview_idle');
+  const next=new Image();
+  next.onload=()=>{img.src=next.src;img.style.display='block';idle.style.display='none';};
+  next.src='/api/preview.jpg?t='+Date.now();
+}
+async function refreshLogs(){
+  if(!logsVisible) return;
+  try{
+    const r=await fetch('/api/logs'); const d=await r.json();
+    const el=document.getElementById('logs_box');
+    const atBottom=(el.scrollHeight-el.scrollTop-el.clientHeight)<28;
+    el.textContent=(d.logs||[]).join('\\n')||'Chưa có nhật ký.';
+    if(atBottom) el.scrollTop=el.scrollHeight;
+  }catch(e){}
+}
+function toggleLogs(){
+  logsVisible=!logsVisible;
+  document.getElementById('logs_box').style.display=logsVisible?'block':'none';
+  if(logsVisible) refreshLogs();
+}
+async function sendOrPlay(){
+  const u=document.getElementById('url').value.trim();
+  if(!u){
+    await cmd('jump',0);
+    setMsg('Đã phát ngay video đầu tiên lên M5! Lướt bằng nút trên M5 nhé.');
+    return;
+  }
+  setMsg('Đang giải mã & đẩy video lên M5...');
+  const r=await fetch('/api/play_url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u})});
+  const d=await r.json();
+  setMsg(d.msg||(d.ok?'OK':'Lỗi'));
+  if(d.ok){document.getElementById('url').value='';loadFeed(curTopic,0);}
+}
+async function cmd(c,idx=0){
+  await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:c,idx})});
+  setMsg('Đã gửi lệnh lên M5 — chuyển video ngay lập tức!');
+}
+async function forceSync(){
+  setMsg('Đang đồng bộ lại địa chỉ máy chủ về M5...');
+  const r=await fetch('/api/sync',{method:'POST'}); const d=await r.json();
+  setMsg(d.ok?'Đã đồng bộ thành công về M5 ('+(d.url||'LAN')+')!':'Đồng bộ gặp lỗi, thử lại sau vài giây.');
+}
+async function stopServer(){
+  if(!confirm('Tắt máy chủ TikTok trên máy tính này?')) return;
+  await fetch('/api/shutdown',{method:'POST'});
+  setMsg('Đã gửi lệnh tắt máy chủ. Bạn có thể đóng tab này.');
+}
+function copyRemote(){
+  if(!curRemoteUrl) return;
+  navigator.clipboard?.writeText(curRemoteUrl);
+  setMsg('Đã sao chép link: '+curRemoteUrl);
+}
+function fmt(n){n=Number(n||0);if(n>=1e6)return (n/1e6).toFixed(1)+'M';if(n>=1e3)return (n/1e3).toFixed(1)+'K';return String(n);}
+function setMsg(m){document.getElementById('msg').textContent=m;}
+function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+renderChips(); loadFeed('trending',0); refreshStatus(); refreshLogs();
+setInterval(refreshStatus, 2500);
+setInterval(refreshPreview, 750);
+setInterval(refreshLogs, 3500);
+</script>
+</body>
+</html>
+"""
+
+
+class TikTokHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        # Giu console gon gang
+        pass
+
+    def _send_json(self, code: int, obj: dict):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/" or path == "/index.html":
+            body = WEB_REMOTE_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path == "/health":
+            self._send_json(200, {"ok": True, "cloud": FEED.cloud_mode, "region": "VN"})
+            return
+
+        if path == "/api/logs":
+            self._send_json(200, {"ok": True, "logs": get_recent_logs(80)})
+            return
+
+        if path == "/api/preview.jpg":
+            with FEED.lock:
+                frame_jpg = FEED.latest_frame_jpg
+            if not frame_jpg:
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(frame_jpg)))
+            self.end_headers()
+            self.wfile.write(frame_jpg)
+            return
+
+        if path == "/api/ping":
+            if "M5StickC" in (self.headers.get("User-Agent") or ""):
+                FEED.mark_m5_seen()
+            with FEED.lock:
+                cnt = len(FEED.items)
+                topic = FEED.topic
+                m5_on = (time.time() - FEED.last_m5_ts) < 25.0
+                pub_url = FEED.public_url
+                cloud_m = FEED.cloud_mode
+            self._send_json(200, {
+                "ok": True,
+                "region": "VN",
+                "sharp": FEED.sharp_mode,
+                "cloudMode": cloud_m,
+                "audio": bool(FFMPEG_EXE),
+                "count": cnt,
+                "topic": topic,
+                "m5Online": m5_on,
+                "publicUrl": pub_url,
+                "version": "3.0-WEB-CLOUD-VN-HD",
+            })
+            return
+
+        if path == "/api/remote":
+            if "M5StickC" in (self.headers.get("User-Agent") or ""):
+                FEED.mark_m5_seen()
+            self._send_json(200, FEED.get_remote_status())
+            return
+
+        if path == "/api/feed":
+            if "M5StickC" in (self.headers.get("User-Agent") or ""):
+                FEED.mark_m5_seen()
+            topic = (qs.get("topic") or [""])[0]
+            q = (qs.get("q") or [""])[0]
+            force = (qs.get("refresh") or ["0"])[0] == "1"
+            more = (qs.get("more") or ["0"])[0] == "1"
+            self._send_json(200, FEED.get_feed(topic, q, force=force, more=more))
+            return
+
+        if path == "/api/stream":
+            FEED.mark_m5_seen()
+            topic = (qs.get("topic") or [""])[0]
+            more = (qs.get("more") or ["0"])[0] == "1"
+            idx = int((qs.get("idx") or ["0"])[0])
+            rot = int((qs.get("rot") or ["0"])[0])   # 0=Portrait 135x240, 1=Landscape 240x135
+            want_audio = (qs.get("audio") or ["1"])[0] == "1"
+            fps = max(8, min(22, int((qs.get("fps") or ["14"])[0])))
+            quality = max(26, min(65, int((qs.get("q") or ["44"])[0])))
+
+            if not FEED.items or more or (topic and topic != FEED.topic):
+                FEED.get_feed(topic or FEED.topic, more=more)
+            with FEED.lock:
+                total_cnt = len(FEED.items)
+            if total_cnt <= 0:
+                self._send_json(404, {"ok": False, "err": "Khong co video"})
+                return
+            actual_idx = idx % total_cnt
+            item = FEED.get_item(actual_idx)
+            if not item:
+                self._send_json(404, {"ok": False, "err": "Khong co video"})
+                return
+
+            self._stream_video(item, actual_idx=actual_idx, total_cnt=total_cnt,
+                               rot=rot, want_audio=want_audio, fps=fps, quality=quality)
+            return
+
+        self._send_json(404, {"ok": False, "err": "Not found"})
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(min(length, 8192)) if length > 0 else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8", errors="ignore") or "{}")
+        except Exception:
+            data = {}
+
+        if parsed.path == "/api/play_url":
+            ok, msg, item = FEED.resolve_url_and_enqueue(data.get("url", ""))
+            self._send_json(200 if ok else 400, {
+                "ok": ok,
+                "msg": msg,
+                "author": item["author"] if item else "",
+                "title": item["title"] if item else "",
+            })
+            return
+
+        if parsed.path == "/api/cmd":
+            cmd = str(data.get("cmd") or "").strip().lower()
+            idx = int(data.get("idx") or 0)
+            if cmd == "sharp":
+                FEED.set_sharp_mode(bool(data.get("on", True)))
+                self._send_json(200, {"ok": True, "sharp": FEED.sharp_mode})
+                return
+            if cmd in ("next", "prev", "jump"):
+                FEED.set_remote_cmd(cmd, idx)
+                self._send_json(200, {"ok": True})
+                return
+            self._send_json(400, {"ok": False, "msg": "Lenh khong hop le"})
+            return
+
+        if parsed.path == "/api/sync":
+            with FEED.lock:
+                pub = FEED.public_url
+                eip = FEED.edge_ip
+                skey = FEED.sync_key
+                cmode = FEED.cloud_mode
+            if pub and not eip:
+                host = urllib.parse.urlparse(pub).hostname or ""
+                if host:
+                    eip = resolve_doh_ipv4(host)
+                    with FEED.lock:
+                        FEED.edge_ip = eip
+            ok = publish_tunnel_url(skey, pub, FEED.http_port, eip, cloud_mode=cmode)
+            self._send_json(200, {"ok": ok, "url": pub, "cloud": cmode})
+            return
+
+        if parsed.path == "/api/shutdown":
+            if FEED.cloud_mode:
+                self._send_json(403, {"ok": False, "msg": "Khong the tat may chu o che do Cloud"})
+                return
+            self._send_json(200, {"ok": True, "msg": "Dang tat may chu..."})
+            log_event("[Web] Nhan lenh tat may chu tu Web Dashboard")
+            def _do_stop():
+                time.sleep(0.25)
+                if _SERVER_REF.get("stop_evt"):
+                    _SERVER_REF["stop_evt"].set()
+                if _SERVER_REF.get("httpd"):
+                    _SERVER_REF["httpd"].shutdown()
+            threading.Thread(target=_do_stop, daemon=True).start()
+            return
+
+        self._send_json(404, {"ok": False})
+
+    def _stream_video(self, item: dict, actual_idx: int, total_cnt: int,
+                      rot: int, want_audio: bool, fps: int, quality: int):
+        target_w, target_h = (240, 135) if rot == 1 else (135, 240)
+        use_audio = bool(want_audio and FFMPEG_EXE)
+        play_url = item["play"]
+
+        local_mp4 = download_cached_mp4(item)
+        media_src = local_mp4 if local_mp4 else play_url
+
+        cap = cv2.VideoCapture(media_src, cv2.CAP_FFMPEG)
+        if not cap.isOpened():
+            cap.release()
+            cap = cv2.VideoCapture(media_src)
+        if not cap.isOpened():
+            cap.release()
+            print(f"[Stream] Khong mo duoc video: {item['author']}")
+            self._send_json(502, {"ok": False, "err": "Khong mo duoc luong video"})
+            return
+
+        src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        if src_fps < 5 or src_fps > 120:
+            src_fps = 30.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        dur_sec = max(1.0, float(item.get("dur") or (total_frames / src_fps if total_frames > 0 else 15.0)))
+
+        stop_evt = threading.Event()
+        audio_q = queue.Queue(maxsize=12)
+        ff_proc = None
+        if use_audio:
+            ff_proc = start_ffmpeg_audio_reader(media_src, stop_evt, audio_q)
+            if ff_proc and local_mp4:
+                # Cho chunk PCM dau tien (~30ms) de hinh & tieng khop ngay frame 0!
+                t_wait = time.monotonic()
+                while audio_q.empty() and (time.monotonic() - t_wait < 0.25):
+                    time.sleep(0.01)
+
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Cache-Control", "no-store, no-transform")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            # Header 8 byte: "AVM5" + audio_rate(u16) + fps(u8) + has_audio(u8)
+            hdr = b"AVM5" + struct.pack("<HBB", AUDIO_RATE, fps, 1 if (use_audio and ff_proc) else 0)
+            self.wfile.write(hdr)
+
+            # Goi pkt_type=5 (META JSON) ngay dau stream de M5 khong can goi /api/feed rieng!
+            meta_bytes = json.dumps({
+                "idx": actual_idx,
+                "total": total_cnt,
+                "author": item["author"],
+                "title": compact_text(item["title"], 72),
+                "likes": item["likes"],
+                "comments": item["comments"],
+                "dur": item["dur"],
+            }, ensure_ascii=False).encode("utf-8")
+            self.wfile.write(struct.pack("<BBHI", 5, 0, actual_idx, len(meta_bytes)) + meta_bytes)
+            self.wfile.flush()
+
+            sharp_on = FEED.sharp_mode
+            clahe = cv2.createCLAHE(clipLimit=1.35, tileGridSize=(4, 4)) if sharp_on else None
+            encoder = AdaptiveJpegEncoder(sharp_mode=sharp_on, max_bytes=MAX_JPEG_BYTES)
+            log_event(
+                f"[Stream] BAT DAU [{item.get('region','VN')}] {item['author']} "
+                f"({target_w}x{target_h}, {fps}fps, {'HD-444' if sharp_on else 'LITE'}, audio={int(bool(ff_proc))})"
+            )
+
+            # Tai truoc video ke tiep o nen de bam "Next" la chay tuc thi (<0.1s)
+            try:
+                cur_list = FEED.items
+                cur_pos = next((k for k, v in enumerate(cur_list) if v["id"] == item["id"]), -1)
+                if cur_pos >= 0 and len(cur_list) > 1:
+                    nxt = dict(cur_list[(cur_pos + 1) % len(cur_list)])
+                    threading.Thread(target=download_cached_mp4, args=(nxt,), daemon=True).start()
+            except Exception:
+                pass
+
+            frame_period = 1.0 / float(fps)
+            t0 = time.monotonic()
+            next_vid_t = t0
+            src_pos = 0
+            frames_sent = 0
+            total_jpg_bytes = 0
+            audio_done = (ff_proc is None)
+            start_seq = FEED.remote_seq
+            switched_remote = False
+
+            def flush_audio(prog_pm: int, max_chunks: int = 3):
+                nonlocal audio_done
+                sent = 0
+                while not audio_done and sent < max_chunks:
+                    try:
+                        chunk = audio_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if chunk is None:
+                        audio_done = True
+                        break
+                    pkt = struct.pack("<BBHI", 2, 0, prog_pm, len(chunk)) + chunk
+                    self.wfile.write(pkt)
+                    sent += 1
+
+            while True:
+                # Neu Web vua bam "▶ Phat", day goi lenh pkt_type=4 ngay lap tuc (<100ms)!
+                if FEED.remote_seq != start_seq:
+                    st = FEED.get_remote_status()
+                    cmd = st.get("cmd")
+                    total_cnt = max(1, len(FEED.items))
+                    if cmd == "jump":
+                        target_idx = max(0, min(total_cnt - 1, int(st.get("idx") or 0)))
+                    elif cmd == "prev":
+                        cur_pos = next((k for k, v in enumerate(FEED.items) if v["id"] == item["id"]), 0)
+                        target_idx = (cur_pos - 1) % total_cnt
+                    else:
+                        cur_pos = next((k for k, v in enumerate(FEED.items) if v["id"] == item["id"]), 0)
+                        target_idx = (cur_pos + 1) % total_cnt
+                    self.wfile.write(struct.pack("<BBHI", 4, 0, target_idx, 0))
+                    self.wfile.flush()
+                    switched_remote = True
+                    print(f"[Stream] Web chuyen video -> idx={target_idx}")
+                    break
+
+                now = time.monotonic()
+                elapsed = now - t0
+                prog_pm = max(0, min(1000, int((elapsed / dur_sec) * 1000.0)))
+
+                # Uu tien day PCM audio neu co san de khong bao gio khuc khich tieng
+                flush_audio(prog_pm, max_chunks=2)
+
+                if now < next_vid_t:
+                    sleep_s = min(0.015, next_vid_t - now)
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
+                    continue
+
+                # Bo qua khung nguon thua de video bam sat thoi gian thuc
+                target_src_idx = int(elapsed * src_fps)
+                while src_pos < target_src_idx - 1:
+                    if not cap.grab():
+                        break
+                    src_pos += 1
+
+                ok, frame = cap.read()
+                src_pos += 1
+                if not ok or frame is None:
+                    break
+
+                resized = crop_and_enhance(frame, target_w, target_h, clahe=clahe, sharp_mode=sharp_on)
+                jpg = encoder.encode(resized)
+                if jpg:
+                    pkt = struct.pack("<BBHI", 1, 0, prog_pm, len(jpg)) + jpg
+                    self.wfile.write(pkt)
+                    frames_sent += 1
+                    total_jpg_bytes += len(jpg)
+                    if frames_sent == 1 or (frames_sent % 4 == 0):
+                        FEED.update_preview(jpg, item["author"], item["title"], encoder.last_tag, fps, prog_pm)
+
+                flush_audio(prog_pm, max_chunks=1)
+                self.wfile.flush()
+
+                next_vid_t += frame_period
+                if next_vid_t < now - 0.15:
+                    next_vid_t = now + frame_period * 0.5
+
+            if not switched_remote:
+                # Gui EOF packet (type=3)
+                self.wfile.write(struct.pack("<BBHI", 3, 0, 1000, 0))
+                self.wfile.flush()
+                avg_kb = (total_jpg_bytes / max(1, frames_sent)) / 1024.0
+                log_event(f"[Stream] XONG {item['author']} ({frames_sent} frames, avg={avg_kb:.1f}KB, mode={encoder.last_tag})")
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        except Exception as e:
+            log_event(f"[Stream] Loi stream: {e}")
+        finally:
+            stop_evt.set()
+            FEED.clear_now_playing()
+            cap.release()
+            if ff_proc is not None:
+                try:
+                    ff_proc.terminate()
+                except Exception:
+                    pass
+
+
+def udp_discovery_loop(http_port: int, stop_evt: threading.Event):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("0.0.0.0", DISCOVERY_PORT))
+    except Exception as e:
+        print(f"[UDP] Khong bind duoc port {DISCOVERY_PORT}: {e}")
+        return
+    sock.settimeout(0.5)
+    print(f"[UDP] Auto-discovery san sang tren port {DISCOVERY_PORT}")
+    while not stop_evt.is_set():
+        try:
+            data, addr = sock.recvfrom(256)
+        except socket.timeout:
+            continue
+        except Exception:
+            break
+        if data and data.startswith(DISCOVERY_MAGIC):
+            lan_ip = get_lan_ip()
+            reply = json.dumps({
+                "ok": True,
+                "url": f"http://{lan_ip}:{http_port}",
+                "audio": bool(FFMPEG_EXE),
+                "version": "1.0",
+            }).encode("utf-8")
+            try:
+                sock.sendto(reply, addr)
+            except Exception:
+                pass
+    sock.close()
+
+
+def load_or_create_sync_key(override_key: str = "") -> str:
+    if override_key and override_key.strip():
+        return override_key.strip()
+    env_key = (os.environ.get("SYNC_KEY") or "").strip()
+    if env_key:
+        return env_key
+    try:
+        if os.path.exists(SYNC_KEY_FILE):
+            with open(SYNC_KEY_FILE, "r", encoding="utf-8") as f:
+                k = f.read().strip()
+                if k:
+                    return k
+        with open(SYNC_KEY_FILE, "w", encoding="utf-8") as f:
+            f.write(DEFAULT_SYNC_KEY)
+    except Exception:
+        pass
+    return DEFAULT_SYNC_KEY
+
+
+def publish_tunnel_url(sync_key: str, tunnel_url: str, port: int = DEFAULT_HTTP_PORT,
+                       cf_ip: str = "", cloud_mode: bool = False) -> bool:
+    data_obj = {
+        "audio": bool(FFMPEG_EXE),
+        "ts": int(time.time()),
+    }
+    if cloud_mode:
+        data_obj["cloud"] = True
+    else:
+        data_obj["lan"] = f"http://{get_lan_ip()}:{port}"
+    if tunnel_url:
+        data_obj["url"] = tunnel_url
+    if cf_ip:
+        data_obj["ip"] = cf_ip
+    payload = json.dumps(data_obj)
+    try:
+        r = requests.post(
+            f"{NTFY_BASE}/{sync_key}",
+            data=payload.encode("utf-8"),
+            headers={"Title": "M5TikTok", "Content-Type": "text/plain"},
+            timeout=8,
+        )
+        ok = (200 <= r.status_code < 300)
+        if ok:
+            mode_lbl = "CLOUD 24/7" if cloud_mode else "LAN+TuXa"
+            log_event(f"[CloudSync] Da dong bo {mode_lbl}{'+IP' if cf_ip else ''} len M5 (ntfy/{sync_key})")
+        else:
+            log_event(f"[CloudSync] Gui ntfy loi HTTP {r.status_code}")
+        return ok
+    except Exception as e:
+        log_event(f"[CloudSync] Loi gui ntfy: {e}")
+        return False
+
+
+def cloud_sync_loop(sync_key: str, public_url: str, port: int, stop_evt: threading.Event):
+    """Vong lap dong bo tu dong khi chay 24/7 tren Hugging Face Spaces / Render / Docker Cloud."""
+    host = urllib.parse.urlparse(public_url).hostname or ""
+    last_pub = 0.0
+    while not stop_evt.is_set():
+        now = time.time()
+        if now - last_pub >= 90.0:
+            edge_ip = resolve_doh_ipv4(host) if host else ""
+            with FEED.lock:
+                FEED.edge_ip = edge_ip
+            if publish_tunnel_url(sync_key, public_url, port, edge_ip, cloud_mode=True):
+                last_pub = now
+            else:
+                last_pub = now - 75.0  # Thu lai sau 15s neu tam loi mang
+        time.sleep(2.0)
+
+
+def resolve_doh_ipv4(host: str) -> str:
+    try:
+        dr = requests.get(
+            f"https://1.1.1.1/dns-query?name={host}&type=A",
+            headers={"Accept": "application/dns-json"},
+            timeout=4,
+        )
+        answers = dr.json().get("Answer") or []
+        for a in answers:
+            if a.get("type") == 1 and a.get("data"):
+                return str(a["data"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def verify_url_via_doh(url: str) -> tuple[bool, str]:
+    """Xac thuc tunnel HTTPS qua DNS 1.1.1.1 (DoH) va tra ve (ok, cf_ipv4)."""
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or ""
+    if not host:
+        return False, ""
+    cf_ip = resolve_doh_ipv4(host)
+    # 1. Thu requests binh thuong truoc
+    try:
+        r = requests.get(f"{url}/api/ping", timeout=4)
+        if r.status_code == 200 and r.json().get("ok"):
+            if not cf_ip:
+                try:
+                    cf_ip = socket.gethostbyname(host)
+                except Exception:
+                    pass
+            return True, cf_ip
+    except Exception:
+        pass
+    # 2. Fallback: ket noi truc tiep IP tu DoH co SNI
+    if not cf_ip:
+        return False, ""
+    try:
+        import http.client
+        import ssl
+        ctx = ssl.create_default_context()
+        raw_sock = socket.create_connection((cf_ip, 443), timeout=5)
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        conn = http.client.HTTPSConnection(host, 443, timeout=5, context=ctx)
+        conn.sock = tls_sock
+        conn.request("GET", "/api/ping", headers={"Host": host, "Connection": "close"})
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="ignore")
+        conn.close()
+        ok = resp.status == 200 and '"ok": true' in body.lower().replace('"ok":true', '"ok": true')
+        return ok, cf_ip
+    except Exception:
+        return False, cf_ip
+
+
+class CloudTunnelManager:
+    """Tu dong mo Cloudflare HTTPS Tunnel + xac thuc + dong bo ntfy.sh + tu restart khi dut."""
+
+    def __init__(self, port: int, sync_key: str, stop_evt: threading.Event):
+        self.port = port
+        self.sync_key = sync_key
+        self.stop_evt = stop_evt
+        self.public_url = ""
+        self.cf_ip = ""
+        self.proc = None
+        self._thread = None
+
+    def start(self):
+        cf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cloudflared.exe")
+        if not os.path.exists(cf):
+            print("[Tunnel] Khong thay tools\\cloudflared.exe — chi chay che do LAN!")
+            return
+        self._thread = threading.Thread(target=self._run_loop, args=(cf,), daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        if self.proc:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+
+    def _run_loop(self, cf_path: str):
+        pat = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+        while not self.stop_evt.is_set():
+            try:
+                self.public_url = ""
+                creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                self.proc = subprocess.Popen(
+                    [
+                        cf_path, "tunnel",
+                        "--no-autoupdate",
+                        "--protocol", "http2",
+                        "--url", f"http://127.0.0.1:{self.port}",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    creationflags=creationflags,
+                )
+                print("[Tunnel] Dang mo ket noi tu xa Cloudflare HTTPS...")
+                url_ready = threading.Event()
+                last_pub = [0.0]
+
+                def republisher():
+                    while not self.stop_evt.is_set() and self.proc and self.proc.poll() is None:
+                        if url_ready.is_set() and self.public_url and (time.time() - last_pub[0] >= 90.0):
+                            if publish_tunnel_url(self.sync_key, self.public_url, self.port, self.cf_ip):
+                                last_pub[0] = time.time()
+                        time.sleep(2.0)
+
+                threading.Thread(target=republisher, daemon=True).start()
+
+                reg_seen = False
+                cand_url = ""
+                for line in self.proc.stdout:
+                    if self.stop_evt.is_set():
+                        break
+                    if not cand_url:
+                        m = pat.search(line)
+                        if m:
+                            cand_url = m.group(0)
+                            print(f"[Tunnel] Da tao URL: {cand_url}")
+                    if not reg_seen and ("Registered tunnel connection" in line):
+                        reg_seen = True
+                        if cand_url and not self.public_url:
+                            print("[Tunnel] Da ket noi Cloudflare edge — dang xac thuc & dong bo...")
+                            threading.Thread(
+                                target=self._verify_and_publish,
+                                args=(cand_url, url_ready, last_pub),
+                                daemon=True,
+                            ).start()
+
+                self.proc.wait()
+            except Exception as e:
+                print(f"[Tunnel] Loi tien trinh cloudflared: {e}")
+            if not self.stop_evt.is_set():
+                print("[Tunnel] Mat ket noi, tu dong khoi dong lai sau 3 giay...")
+                time.sleep(3.0)
+
+    def _verify_and_publish(self, cand_url: str, url_ready: threading.Event, last_pub: list):
+        time.sleep(2.5)  # Cho Cloudflare DNS propagate truoc khi truy van dau tien
+        verified = False
+        cf_ip = ""
+        for attempt in range(1, 14):
+            if self.stop_evt.is_set():
+                return
+            ok, ip_got = verify_url_via_doh(cand_url)
+            if ip_got:
+                cf_ip = ip_got
+            if ok:
+                verified = True
+                break
+            time.sleep(2.0)
+
+        self.public_url = cand_url
+        self.cf_ip = cf_ip
+        with FEED.lock:
+            FEED.public_url = cand_url
+            FEED.edge_ip = cf_ip
+        log_event("=" * 56)
+        if verified:
+            log_event(f"[Tunnel OK] XEM TU XA SAN SANG: {cand_url} (IP: {cf_ip or 'auto'})")
+        else:
+            log_event(f"[Tunnel OK] DA BAT TUNNEL TU XA: {cand_url} (IP: {cf_ip or 'auto'})")
+        log_event("M5StickC Plus SE TU DONG TIM THAY (0 can nhap link!)")
+        log_event("=" * 56)
+        if publish_tunnel_url(self.sync_key, cand_url, self.port, cf_ip):
+            last_pub[0] = time.time()
+        url_ready.set()
+
+
+def prefetch_startup():
+    FEED.get_feed("trending", force=True)
+    first = FEED.get_item(0)
+    if first:
+        download_cached_mp4(first)
+
+
+def main():
+    env_port = int(os.environ.get("PORT") or DEFAULT_HTTP_PORT)
+    parser = argparse.ArgumentParser(description="aloalo OS TikTok Bridge Server (Cloud 24/7 + PC Web)")
+    parser.add_argument("--port", type=int, default=env_port)
+    parser.add_argument("--tunnel", action="store_true", help="(Mac dinh da bat tren PC) Mo Cloudflare Tunnel HTTPS")
+    parser.add_argument("--no-tunnel", action="store_true", help="Chi chay mang LAN noi bo")
+    parser.add_argument("--cloud", action="store_true", help="Che do Cloud 24/7 (Hugging Face Spaces / Render / Docker)")
+    parser.add_argument("--public-url", type=str, default="", help="URL HTTPS cong khai (tu dong nhan tu SPACE_HOST/PUBLIC_URL)")
+    parser.add_argument("--open-web", action="store_true", help="Tu dong mo trang Web Dashboard tren trinh duyet")
+    parser.add_argument("--sync-key", type=str, default="", help="Khoa ntfy dong bo tu xa")
+    args = parser.parse_args()
+
+    sync_key = load_or_create_sync_key(args.sync_key)
+    cloud_url = detect_cloud_public_url(args.public_url)
+    cloud_mode = bool(args.cloud or cloud_url)
+    use_tunnel = (not cloud_mode) and (not args.no_tunnel)
+    lan_ip = get_lan_ip()
+
+    with FEED.lock:
+        FEED.http_port = args.port
+        FEED.sync_key = sync_key
+        FEED.cloud_mode = cloud_mode
+        if cloud_url:
+            FEED.public_url = cloud_url
+
+    log_event("=" * 56)
+    log_event("aloalo OS — TikTok Bridge (VN 100% + SIEU NET HD 4:4:4)")
+    log_event(f"Che do     : {'CLOUD WEB 24/7' if cloud_mode else 'PC WEB DASHBOARD + TUNNEL'}")
+    if cloud_mode:
+        log_event(f"Public URL : {cloud_url or '(cho cau hinh PUBLIC_URL / SPACE_HOST)'}")
+    else:
+        log_event(f"Web Local  : http://127.0.0.1:{args.port} (LAN: http://{lan_ip}:{args.port})")
+        log_event(f"Auto Tu Xa : {'BAT (Cloudflare HTTPS + ntfy)' if use_tunnel else 'TAT (--no-tunnel)'}")
+    log_event(f"Sync Key   : {sync_key}")
+    log_event(f"Am thanh   : {'CO (ffmpeg san sang)' if FFMPEG_EXE else 'KHONG (chi video)'}")
+    log_event("=" * 56)
+
+    stop_evt = threading.Event()
+    # Nap truoc feed VN + tai san video dau tien o nen
+    threading.Thread(target=prefetch_startup, daemon=True).start()
+
+    tunnel_mgr = None
+    if cloud_mode:
+        if cloud_url:
+            threading.Thread(
+                target=cloud_sync_loop,
+                args=(sync_key, cloud_url, args.port, stop_evt),
+                daemon=True,
+            ).start()
+        else:
+            log_event("[Cloud] Luu y: chua thay bien SPACE_HOST / PUBLIC_URL de tu dong bo ntfy!")
+    else:
+        # Dang ngay LAN URL len ntfy de M5 cung Wi-Fi thay lap tuc
+        threading.Thread(target=lambda: publish_tunnel_url(sync_key, "", args.port), daemon=True).start()
+        threading.Thread(target=udp_discovery_loop, args=(args.port, stop_evt), daemon=True).start()
+        if use_tunnel:
+            tunnel_mgr = CloudTunnelManager(args.port, sync_key, stop_evt)
+            tunnel_mgr.start()
+
+    server = ThreadingHTTPServer(("0.0.0.0", args.port), TikTokHandler)
+    _SERVER_REF["httpd"] = server
+    _SERVER_REF["stop_evt"] = stop_evt
+
+    if args.open_web and not cloud_mode:
+        def _open_browser():
+            time.sleep(0.5)
+            url = f"http://127.0.0.1:{args.port}"
+            log_event(f"[Web] Tu dong mo Web Dashboard: {url}")
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+        threading.Thread(target=_open_browser, daemon=True).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log_event("Dang dung TikTok Bridge...")
+    finally:
+        stop_evt.set()
+        server.server_close()
+        if tunnel_mgr:
+            tunnel_mgr.stop()
+
+
+if __name__ == "__main__":
+    main()
