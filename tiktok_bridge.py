@@ -982,14 +982,14 @@ WEB_REMOTE_HTML = """<!doctype html>
               <img id="preview_img" alt="M5 Live">
               <div id="preview_idle" class="m5-idle">
                 <div class="note">♪</div>
-                Mở mục <b>TikTok</b> trên M5 hoặc bấm <b>▶ Phát</b>
+                Tự động phát 100% ngay khi mở <b>TikTok</b> trên M5
               </div>
               <div class="m5-prog"><i id="np_prog"></i></div>
             </div>
           </div>
           <div class="m5-info">
             <div id="np_author" class="np-author">aloalo TikTok</div>
-            <div id="np_title" class="np-title">Chờ M5 kết nối để xem trước trực tiếp khung hình đang chiếu trên đồng hồ M5.</div>
+            <div id="np_title" class="np-title">Mở mục TikTok trên M5 là tự phát ngay 100% — không cần bấm Phát trên Web.</div>
             <div id="np_meta" class="np-meta">HD Siêu Mượt • 11025Hz Audio</div>
           </div>
         </div>
@@ -1058,6 +1058,7 @@ let curItems=[];
 let curRemoteUrl='';
 let logsVisible=true;
 let previewActive=false;
+let autoTriggered=false;
 
 function renderSharpBtn(){
   const b=document.getElementById('btn_sharp');
@@ -1096,7 +1097,10 @@ async function loadFeed(topic,push,more=0,refresh=0){
   const d=await r.json();
   curItems=d.items||[];
   filterLocal();
-  if(push) setMsg('Đã chọn chủ đề '+d.topicLabel+' (100% VN) — bấm ▶ Phát để xem ngay!');
+  if(push){
+    await cmd('jump',0);
+    setMsg('Đã chuyển sang chủ đề '+d.topicLabel+' (100% VN) — tự động phát ngay lên M5!');
+  }
   if(more) setMsg('Đã nạp thêm video Việt Nam mới ('+curItems.length+' video)!');
 }
 async function refreshStatus(){
@@ -1123,6 +1127,11 @@ async function refreshStatus(){
     }
     const np=s.nowPlaying||{};
     previewActive=Boolean(np.active||np.hasPreview);
+    if(!autoTriggered && s.m5Online && !np.active){
+      autoTriggered=true;
+      await cmd('jump',0);
+      setMsg('Đã phát hiện M5 — tự động phát video đầu tiên!');
+    }
     if(np.author){
       document.getElementById('np_author').textContent=np.author;
       document.getElementById('np_title').textContent=np.title||'Video TikTok Việt Nam';
@@ -1311,13 +1320,34 @@ class TikTokHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "err": "Khong co video"})
                 return
             actual_idx = idx % total_cnt
-            item = FEED.get_item(actual_idx)
-            if not item:
-                self._send_json(404, {"ok": False, "err": "Khong co video"})
+            chosen = None
+            max_tries = min(3, total_cnt)
+            for step in range(max_tries):
+                cand_idx = (actual_idx + step) % total_cnt
+                cand = FEED.get_item(cand_idx)
+                if not cand:
+                    continue
+                local_mp4 = download_cached_mp4(cand)
+                media_src = local_mp4 if local_mp4 else cand["play"]
+                cap = cv2.VideoCapture(media_src, cv2.CAP_FFMPEG)
+                if not cap.isOpened():
+                    cap.release()
+                    cap = cv2.VideoCapture(media_src)
+                if cap.isOpened():
+                    chosen = (cand, cand_idx, cap, media_src)
+                    if step > 0:
+                        log_event(f"[Stream] Tu bo qua video #{actual_idx} loi -> phat ngay #{cand_idx} {cand['author']}")
+                    break
+                cap.release()
+                log_event(f"[Stream] Video #{cand_idx} khong mo duoc ({cand['author']}), thu video ke tiep...")
+            if not chosen:
+                self._send_json(502, {"ok": False, "err": "Khong mo duoc luong video"})
                 return
 
+            item, actual_idx, cap, media_src = chosen
             self._stream_video(item, actual_idx=actual_idx, total_cnt=total_cnt,
-                               rot=rot, want_audio=want_audio, fps=fps, quality=quality)
+                               rot=rot, want_audio=want_audio, fps=fps, quality=quality,
+                               cap=cap, media_src=media_src)
             return
 
         self._send_json(404, {"ok": False, "err": "Not found"})
@@ -1389,24 +1419,24 @@ class TikTokHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False})
 
     def _stream_video(self, item: dict, actual_idx: int, total_cnt: int,
-                      rot: int, want_audio: bool, fps: int, quality: int):
+                      rot: int, want_audio: bool, fps: int, quality: int,
+                      cap=None, media_src: str = ""):
         target_w, target_h = (240, 135) if rot == 1 else (135, 240)
         fps = min(fps, 12) if (FEED.cloud_mode or IS_LOW_CPU) else min(fps, 15)
         use_audio = bool(want_audio and FFMPEG_EXE)
-        play_url = item["play"]
 
-        local_mp4 = download_cached_mp4(item)
-        media_src = local_mp4 if local_mp4 else play_url
-
-        cap = cv2.VideoCapture(media_src, cv2.CAP_FFMPEG)
-        if not cap.isOpened():
-            cap.release()
-            cap = cv2.VideoCapture(media_src)
-        if not cap.isOpened():
-            cap.release()
-            log_event(f"[Stream] Khong mo duoc video: {item['author']}")
-            self._send_json(502, {"ok": False, "err": "Khong mo duoc luong video"})
-            return
+        if cap is None:
+            local_mp4 = download_cached_mp4(item)
+            media_src = local_mp4 if local_mp4 else item["play"]
+            cap = cv2.VideoCapture(media_src, cv2.CAP_FFMPEG)
+            if not cap.isOpened():
+                cap.release()
+                cap = cv2.VideoCapture(media_src)
+            if not cap.isOpened():
+                cap.release()
+                log_event(f"[Stream] Khong mo duoc video: {item['author']}")
+                self._send_json(502, {"ok": False, "err": "Khong mo duoc luong video"})
+                return
 
         src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         if src_fps < 5 or src_fps > 120:
