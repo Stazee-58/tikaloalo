@@ -1624,7 +1624,8 @@ def load_or_create_sync_key(override_key: str = "") -> str:
 
 
 def publish_tunnel_url(sync_key: str, tunnel_url: str, port: int = DEFAULT_HTTP_PORT,
-                       cf_ip: str = "", cloud_mode: bool = False) -> bool:
+                       cf_ip: str = "", cloud_mode: bool = False,
+                       return_status: bool = False):
     data_obj = {
         "audio": bool(FFMPEG_EXE),
         "ts": int(time.time()),
@@ -1649,28 +1650,38 @@ def publish_tunnel_url(sync_key: str, tunnel_url: str, port: int = DEFAULT_HTTP_
         if ok:
             mode_lbl = "CLOUD 24/7" if cloud_mode else "LAN+TuXa"
             log_event(f"[CloudSync] Da dong bo {mode_lbl}{'+IP' if cf_ip else ''} len M5 (ntfy/{sync_key})")
+        elif r.status_code == 429 and cloud_mode:
+            log_event(
+                f"[CloudSync] ntfy.sh tam gioi han IP dung chung (HTTP 429) — "
+                f"tam nghi 10 phut (URL co dinh {tunnel_url} van hoat dong binh thuong)"
+            )
         else:
             log_event(f"[CloudSync] Gui ntfy loi HTTP {r.status_code}")
-        return ok
+        return (ok, r.status_code) if return_status else ok
     except Exception as e:
         log_event(f"[CloudSync] Loi gui ntfy: {e}")
-        return False
+        return (False, 0) if return_status else False
 
 
 def cloud_sync_loop(sync_key: str, public_url: str, port: int, stop_evt: threading.Event):
     """Vong lap dong bo tu dong khi chay 24/7 tren Hugging Face Spaces / Render / Docker Cloud."""
     host = urllib.parse.urlparse(public_url).hostname or ""
-    last_pub = 0.0
+    next_pub_ts = 0.0
     while not stop_evt.is_set():
         now = time.time()
-        if now - last_pub >= 90.0:
+        if now >= next_pub_ts:
             edge_ip = resolve_doh_ipv4(host) if host else ""
             with FEED.lock:
                 FEED.edge_ip = edge_ip
-            if publish_tunnel_url(sync_key, public_url, port, edge_ip, cloud_mode=True):
-                last_pub = now
+            ok, status_code = publish_tunnel_url(
+                sync_key, public_url, port, edge_ip, cloud_mode=True, return_status=True
+            )
+            if ok:
+                next_pub_ts = now + 180.0
+            elif status_code == 429:
+                next_pub_ts = now + 600.0
             else:
-                last_pub = now - 75.0  # Thu lai sau 15s neu tam loi mang
+                next_pub_ts = now + 15.0
         time.sleep(2.0)
 
 
