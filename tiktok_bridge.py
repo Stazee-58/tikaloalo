@@ -46,12 +46,19 @@ NTFY_BASE = "https://ntfy.sh"
 AUDIO_RATE = 11025
 PCM_CHUNK_SAMPLES = 1102  # ~100ms @ 11025Hz
 PCM_CHUNK_BYTES = PCM_CHUNK_SAMPLES * 2
-MAX_JPEG_BYTES = 10000    # Gioi han cung cua JPG_BUF_SIZE=10240B tren ESP32
-SMOOTH_MAX_JPEG_BYTES = 6200  # 4:2:0 Q74 (~25ms decode ESP32, giam 40% bang thong, sieu muot!)
-CLOUD_MAX_JPEG_BYTES = 4600   # Render Cloud Free (0.1 vCPU): sieu nhe, 0 giat mang/CPU!
+MAX_JPEG_BYTES = 10000    # Gioi han cung cua buffer cu tren ESP32
+TURBO_MAX_JPEG_BYTES = 6400   # LAN/PC video-only: <=6.4KB vua khit triple-buffer 7KB/slot tren M5!
+SMOOTH_MAX_JPEG_BYTES = 6200  # Tuong thich nguoc che do co tieng
+CLOUD_MAX_JPEG_BYTES = 3800   # Cloud video-only 16fps: ~2.6-3.4KB/khung (~48KB/s), sieu muot!
 MP4_CACHE_DIR = os.path.join(tempfile.gettempdir(), "aloalo_tiktok_cache")
+AVM5_PACK_DIR = os.path.join(MP4_CACHE_DIR, "packs")
 os.makedirs(MP4_CACHE_DIR, exist_ok=True)
+os.makedirs(AVM5_PACK_DIR, exist_ok=True)
 _CACHE_LOCK = threading.Lock()
+_PACK_LOCK = threading.Lock()
+_PACK_Q: queue.Queue = queue.Queue(maxsize=24)
+_PACK_PENDING: set[str] = set()
+_PACK_WORKER_STARTED = False
 _LOG_LOCK = threading.Lock()
 _LOG_RING = deque(maxlen=120)
 _BOOT_TS = time.time()
@@ -171,12 +178,11 @@ HD_JPEG_LADDER = [
     (_SF_420, 28, "420-Q28"),
 ]
 CLOUD_JPEG_LADDER = [
-    (_SF_420, 64, "420-Q64"),
-    (_SF_420, 54, "420-Q54"),
-    (_SF_420, 44, "420-Q44"),
-    (_SF_420, 34, "420-Q34"),
-    (_SF_420, 26, "420-Q26"),
-    (_SF_420, 20, "420-Q20"),
+    (_SF_420, 56, "420-Q56"),
+    (_SF_420, 46, "420-Q46"),
+    (_SF_420, 38, "420-Q38"),
+    (_SF_420, 30, "420-Q30"),
+    (_SF_420, 22, "420-Q22"),
 ]
 LITE_JPEG_LADDER = [
     (_SF_420, 54, "420-Q54"),
@@ -237,6 +243,224 @@ def download_cached_mp4(item: dict) -> str:
     except Exception:
         pass
     return ""
+
+
+def _safe_vid_id(item: dict) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "", str(item.get("id") or "")) or str(abs(hash(item["play"])))
+
+
+def pack_path_for(item: dict, rot: int = 0, fps: int = 16) -> str:
+    return os.path.join(AVM5_PACK_DIR, f"{_safe_vid_id(item)}_r{int(rot)}_f{int(fps)}.avm5p")
+
+
+def cap_jpeg_bytes(jpg: bytes, max_bytes: int) -> bytes:
+    if not jpg or len(jpg) <= max_bytes:
+        return jpg
+    arr = np.frombuffer(jpg, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None:
+        return b""
+    for q in (32, 24, 18):
+        params = [int(cv2.IMWRITE_JPEG_QUALITY), q]
+        if _HAS_SF and _SF_420 is not None:
+            params += [int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR), int(_SF_420)]
+        ok, buf = cv2.imencode(".jpg", img, params)
+        if ok:
+            data = buf.tobytes()
+            if len(data) <= max_bytes or q == 18:
+                return data
+    return b""
+
+
+def save_avm5_pack(path: str, fps: int, frames: list[bytes]) -> bool:
+    if not frames:
+        return False
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(b"AVP1" + struct.pack("<HH", int(fps), len(frames)))
+            for jpg in frames:
+                if jpg and len(jpg) <= 65535:
+                    f.write(struct.pack("<H", len(jpg)))
+                    f.write(jpg)
+        os.replace(tmp, path)
+        with _CACHE_LOCK:
+            files = [
+                os.path.join(AVM5_PACK_DIR, fn)
+                for fn in os.listdir(AVM5_PACK_DIR)
+                if fn.endswith(".avm5p")
+            ]
+            if len(files) > 10:
+                files.sort(key=lambda p: os.path.getmtime(p))
+                for old in files[:-10]:
+                    try:
+                        os.remove(old)
+                    except Exception:
+                        pass
+        return True
+    except Exception as e:
+        log_event(f"[Pack] Loi luu .avm5p: {e}")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def load_avm5_pack(path: str) -> tuple[int, list[bytes]]:
+    if not path or not os.path.exists(path) or os.path.getsize(path) <= 4096:
+        return 0, []
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if len(data) < 8 or data[:4] != b"AVP1":
+            return 0, []
+        fps, count = struct.unpack_from("<HH", data, 4)
+        pos = 8
+        frames = []
+        for _ in range(count):
+            if pos + 2 > len(data):
+                break
+            flen = struct.unpack_from("<H", data, pos)[0]
+            pos += 2
+            if pos + flen > len(data):
+                break
+            if flen > 0:
+                frames.append(data[pos:pos + flen])
+            pos += flen
+        if len(frames) >= 6:
+            try:
+                os.utime(path, None)
+            except Exception:
+                pass
+            return int(fps), frames
+    except Exception as e:
+        log_event(f"[Pack] Loi doc .avm5p: {e}")
+    return 0, []
+
+
+def _extract_jpegs_from_buf(buf: bytearray) -> list[bytes]:
+    out = []
+    while True:
+        s = buf.find(b"\xff\xd8")
+        if s < 0:
+            if len(buf) > 2:
+                del buf[:-1]
+            break
+        if s > 0:
+            del buf[:s]
+        e = buf.find(b"\xff\xd9", 2)
+        if e < 0:
+            break
+        out.append(bytes(buf[:e + 2]))
+        del buf[:e + 2]
+    return out
+
+
+def build_avm5_pack(item: dict, rot: int = 0, fps: int = 16) -> str:
+    path = pack_path_for(item, rot=rot, fps=fps)
+    if os.path.exists(path) and os.path.getsize(path) > 4096:
+        return path
+
+    target_w, target_h = (240, 132) if int(rot) == 1 else (134, 238)
+    max_jpg = CLOUD_MAX_JPEG_BYTES if (FEED.cloud_mode or IS_LOW_CPU) else TURBO_MAX_JPEG_BYTES
+    local_mp4 = download_cached_mp4(item)
+    src = local_mp4 if local_mp4 else item.get("play", "")
+    if not src:
+        return ""
+
+    frames: list[bytes] = []
+    if FFMPEG_EXE:
+        qv = "13" if (FEED.cloud_mode or IS_LOW_CPU) else "11"
+        cmd = [
+            FFMPEG_EXE, "-hide_banner", "-loglevel", "error", "-threads", "1",
+            "-t", "20", "-i", src, "-an",
+            "-vf", f"fps={int(fps)},scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={target_w}:{target_h}",
+            "-pix_fmt", "yuvj420p", "-c:v", "mjpeg", "-q:v", qv,
+            "-f", "image2pipe", "pipe:1",
+        ]
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=25, creationflags=creationflags)
+            if proc.stdout:
+                buf = bytearray(proc.stdout)
+                for jpg in _extract_jpegs_from_buf(buf):
+                    c = cap_jpeg_bytes(jpg, max_jpg)
+                    if c:
+                        frames.append(c)
+        except Exception as e:
+            log_event(f"[Pack] ffmpeg loi cho {item.get('author')}: {e}")
+    else:
+        cap = cv2.VideoCapture(src)
+        if cap.isOpened():
+            src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+            if src_fps < 5 or src_fps > 120:
+                src_fps = 30.0
+            enc = AdaptiveJpegEncoder(sharp_mode=FEED.sharp_mode, max_bytes=max_jpg)
+            pos = 0
+            for out_i in range(int(fps) * 20):
+                want_pos = int((out_i / float(fps)) * src_fps)
+                while pos < want_pos:
+                    if not cap.grab():
+                        break
+                    pos += 1
+                ok, fr = cap.read()
+                pos += 1
+                if not ok or fr is None:
+                    break
+                resized = crop_and_enhance(fr, target_w, target_h, sharp_mode=False)
+                jpg = enc.encode(resized)
+                if jpg:
+                    frames.append(jpg)
+        cap.release()
+
+    if len(frames) >= 6 and save_avm5_pack(path, fps, frames):
+        avg_b = sum(len(x) for x in frames) // max(1, len(frames))
+        log_event(f"[Pack OK] {item.get('author')} ({len(frames)}f @ {fps}fps, avg={avg_b}B)")
+        return path
+    return ""
+
+
+def _pack_worker_loop():
+    while True:
+        item, rot, fps = _PACK_Q.get()
+        key = pack_path_for(item, rot=rot, fps=fps)
+        try:
+            if not (os.path.exists(key) and os.path.getsize(key) > 4096):
+                build_avm5_pack(item, rot=rot, fps=fps)
+                time.sleep(0.08)
+        except Exception as e:
+            log_event(f"[Pack] Worker err: {e}")
+        finally:
+            with _PACK_LOCK:
+                _PACK_PENDING.discard(key)
+            _PACK_Q.task_done()
+
+
+def ensure_pack_worker():
+    global _PACK_WORKER_STARTED
+    with _PACK_LOCK:
+        if not _PACK_WORKER_STARTED:
+            _PACK_WORKER_STARTED = True
+            threading.Thread(target=_pack_worker_loop, daemon=True).start()
+
+
+def enqueue_pack_job(item: dict | None, rot: int = 0, fps: int = 16):
+    if not item or not item.get("play"):
+        return
+    ensure_pack_worker()
+    key = pack_path_for(item, rot=rot, fps=fps)
+    if os.path.exists(key) and os.path.getsize(key) > 4096:
+        return
+    with _PACK_LOCK:
+        if key in _PACK_PENDING:
+            return
+        try:
+            _PACK_Q.put_nowait((dict(item), int(rot), int(fps)))
+            _PACK_PENDING.add(key)
+        except queue.Full:
+            pass
 
 TOPICS = [
     ("trending", "Xu hướng VN", []),
@@ -526,6 +750,7 @@ class FeedManager:
 
         with self.lock:
             public_items = []
+            first_three = [dict(it) for it in self.items[:3]]
             for idx, it in enumerate(self.items):
                 public_items.append({
                     "idx": idx,
@@ -537,6 +762,9 @@ class FeedManager:
                     "comments": it["comments"],
                     "dur": it["dur"],
                 })
+        for it in first_three:
+            enqueue_pack_job(it, rot=0, fps=16)
+        with self.lock:
             return {
                 "ok": True,
                 "region": "VN",
@@ -1257,7 +1485,7 @@ class TikTokHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
-            self._send_json(200, {"ok": True, "cloud": FEED.cloud_mode, "region": "VN", "build": "v3.2-TURBO-SMOOTH"})
+            self._send_json(200, {"ok": True, "cloud": FEED.cloud_mode, "region": "VN", "build": "v4.0-VIDEO-TURBO"})
             return
 
         if path == "/api/logs":
@@ -1299,8 +1527,8 @@ class TikTokHandler(BaseHTTPRequestHandler):
                 "topic": topic,
                 "m5Online": m5_on,
                 "publicUrl": pub_url,
-                "build": "v3.2-TURBO-SMOOTH",
-                "version": "3.2-TURBO-SMOOTH",
+                "build": "v4.0-VIDEO-TURBO",
+                "version": "4.0-VIDEO-TURBO",
             })
             return
 
@@ -1325,10 +1553,10 @@ class TikTokHandler(BaseHTTPRequestHandler):
             topic = (qs.get("topic") or [""])[0]
             more = (qs.get("more") or ["0"])[0] == "1"
             idx = int((qs.get("idx") or ["0"])[0])
-            rot = int((qs.get("rot") or ["0"])[0])   # 0=Portrait 135x240, 1=Landscape 240x135
-            want_audio = (qs.get("audio") or ["1"])[0] == "1"
-            fps = max(8, min(22, int((qs.get("fps") or ["14"])[0])))
-            quality = max(26, min(65, int((qs.get("q") or ["44"])[0])))
+            rot = int((qs.get("rot") or ["0"])[0])   # 0=Portrait 135x238, 1=Landscape 240x133
+            want_audio = (qs.get("audio") or ["0"])[0] == "1"
+            fps = max(8, min(24, int((qs.get("fps") or ["16"])[0])))
+            quality = max(22, min(65, int((qs.get("q") or ["44"])[0])))
 
             if not FEED.items or more or (topic and topic != FEED.topic):
                 FEED.get_feed(topic or FEED.topic, more=more)
@@ -1338,6 +1566,16 @@ class TikTokHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "err": "Khong co video"})
                 return
             actual_idx = idx % total_cnt
+
+            # Video-Only FAST PATH: kiem tra .avm5p truoc (0% CPU, khong mo cv2!)
+            if not want_audio:
+                item = FEED.get_item(actual_idx)
+                if not item:
+                    self._send_json(404, {"ok": False, "err": "Khong co video"})
+                    return
+                self._stream_video_turbo(item, actual_idx=actual_idx, total_cnt=total_cnt, rot=rot, fps=fps)
+                return
+
             chosen = None
             max_tries = min(3, total_cnt)
             for step in range(max_tries):
@@ -1436,10 +1674,228 @@ class TikTokHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"ok": False})
 
+    def _enqueue_neighbors(self, item_id: str, rot: int, fps: int, delay_s: float = 0.0):
+        def _do():
+            if delay_s > 0:
+                time.sleep(delay_s)
+            with FEED.lock:
+                cur_list = list(FEED.items)
+            cur_pos = next((k for k, v in enumerate(cur_list) if v["id"] == item_id), -1)
+            if cur_pos >= 0 and len(cur_list) > 1:
+                for off in (1, 2):
+                    if off < len(cur_list):
+                        enqueue_pack_job(cur_list[(cur_pos + off) % len(cur_list)], rot=rot, fps=fps)
+        if delay_s > 0:
+            threading.Thread(target=_do, daemon=True).start()
+        else:
+            _do()
+
+    def _send_stream_headers_and_meta(self, item: dict, actual_idx: int, total_cnt: int, fps: int, has_audio: int):
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Cache-Control", "no-store, no-transform")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        hdr = b"AVM5" + struct.pack("<HBB", AUDIO_RATE, int(fps), int(has_audio))
+        meta_bytes = json.dumps({
+            "idx": actual_idx,
+            "total": total_cnt,
+            "author": item["author"],
+            "title": compact_text(item["title"], 72),
+            "likes": item["likes"],
+            "comments": item["comments"],
+            "dur": item["dur"],
+        }, ensure_ascii=False).encode("utf-8")
+        self.wfile.write(hdr + struct.pack("<BBHI", 5, 0, actual_idx, len(meta_bytes)) + meta_bytes)
+        self.wfile.flush()
+
+    def _check_and_send_remote_switch(self, start_seq: int, item_id: str) -> bool:
+        if FEED.remote_seq == start_seq:
+            return False
+        st = FEED.get_remote_status()
+        cmd = st.get("cmd")
+        with FEED.lock:
+            cur_list = list(FEED.items)
+        total_cnt = max(1, len(cur_list))
+        if cmd == "jump":
+            target_idx = max(0, min(total_cnt - 1, int(st.get("idx") or 0)))
+        elif cmd == "prev":
+            cur_pos = next((k for k, v in enumerate(cur_list) if v["id"] == item_id), 0)
+            target_idx = (cur_pos - 1) % total_cnt
+        else:
+            cur_pos = next((k for k, v in enumerate(cur_list) if v["id"] == item_id), 0)
+            target_idx = (cur_pos + 1) % total_cnt
+        self.wfile.write(struct.pack("<BBHI", 4, 0, target_idx, 0))
+        self.wfile.flush()
+        log_event(f"[Stream] Web chuyen video -> idx={target_idx}")
+        return True
+
+    def _stream_video_turbo(self, item: dict, actual_idx: int, total_cnt: int, rot: int, fps: int):
+        target_w, target_h = (240, 132) if int(rot) == 1 else (134, 238)
+        target_fps = max(8, min(20, int(fps)))
+        max_jpg = CLOUD_MAX_JPEG_BYTES if (FEED.cloud_mode or IS_LOW_CPU) else TURBO_MAX_JPEG_BYTES
+        p_path = pack_path_for(item, rot=rot, fps=target_fps)
+
+        # 1) CACHE HIT: 0% CPU streaming tu .avm5p da encode san!
+        cached_fps, cached_frames = load_avm5_pack(p_path)
+        if cached_frames:
+            use_fps = cached_fps if cached_fps > 0 else target_fps
+            self._enqueue_neighbors(item["id"], rot=rot, fps=target_fps, delay_s=0.0)
+            try:
+                self._send_stream_headers_and_meta(item, actual_idx, total_cnt, use_fps, 0)
+                avg_b = sum(len(x) for x in cached_frames) // max(1, len(cached_frames))
+                log_event(f"[Turbo HIT] [{item.get('region','VN')}] {item['author']} ({len(cached_frames)}f @ {use_fps}fps, avg={avg_b}B)")
+                frame_period = 1.0 / float(use_fps)
+                t0 = time.monotonic()
+                next_t = t0
+                start_seq = FEED.remote_seq
+                switched = False
+                n_frames = len(cached_frames)
+                for i, jpg in enumerate(cached_frames):
+                    if self._check_and_send_remote_switch(start_seq, item["id"]):
+                        switched = True
+                        break
+                    now = time.monotonic()
+                    if now < next_t:
+                        time.sleep(next_t - now)
+                    prog_pm = max(0, min(1000, int(((i + 1) / float(n_frames)) * 1000.0)))
+                    self.wfile.write(struct.pack("<BBHI", 1, 0, prog_pm, len(jpg)) + jpg)
+                    self.wfile.flush()
+                    if i == 0 or (i % 6 == 0):
+                        FEED.update_preview(jpg, item["author"], item["title"], f"PACK-{use_fps}fps", use_fps, prog_pm)
+                    next_t = max(next_t + frame_period, time.monotonic() + frame_period * 0.65)
+                if not switched:
+                    self.wfile.write(struct.pack("<BBHI", 3, 0, 1000, 0))
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                FEED.clear_now_playing()
+            return
+
+        # 2) CACHE MISS: stream truc tiep qua 1 tien trinh ffmpeg MJPEG sieu nhe, dong thoi luu .avm5p cho lan sau!
+        if FFMPEG_EXE:
+            pipe_fps = 14 if IS_LOW_CPU else target_fps
+            self._enqueue_neighbors(item["id"], rot=rot, fps=target_fps, delay_s=2.5 if IS_LOW_CPU else 0.3)
+            with FEED.lock:
+                cur_list = list(FEED.items)
+            chosen = None
+            for step in range(min(3, max(1, len(cur_list)))):
+                cand_idx = (actual_idx + step) % max(1, len(cur_list))
+                cand = FEED.get_item(cand_idx) if cur_list else item
+                if not cand:
+                    continue
+                local_mp4 = download_cached_mp4(cand)
+                media_src = local_mp4 if local_mp4 else cand.get("play", "")
+                if media_src:
+                    chosen = (cand, cand_idx, media_src)
+                    if step > 0:
+                        log_event(f"[Turbo] Tu bo qua video #{actual_idx} loi -> phat #{cand_idx} {cand['author']}")
+                    break
+            if not chosen:
+                self._send_json(502, {"ok": False, "err": "Khong tai duoc video"})
+                return
+
+            item, actual_idx, media_src = chosen
+            qv = "14" if IS_LOW_CPU else "12"
+            cmd = [
+                FFMPEG_EXE, "-hide_banner", "-loglevel", "error", "-threads", "1",
+                "-i", media_src, "-an",
+                "-vf", f"fps={pipe_fps},scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={target_w}:{target_h}",
+                "-pix_fmt", "yuvj420p", "-c:v", "mjpeg", "-q:v", qv,
+                "-f", "image2pipe", "pipe:1",
+            ]
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        bufsize=32768, creationflags=creationflags)
+            except Exception as e:
+                log_event(f"[Turbo] Khong mo duoc ffmpeg: {e}")
+                self._stream_video(item, actual_idx=actual_idx, total_cnt=total_cnt,
+                                   rot=rot, want_audio=False, fps=pipe_fps, quality=36)
+                return
+
+            dur_sec = max(1.0, float(item.get("dur") or 15.0))
+            saved_frames: list[bytes] = []
+            max_save = target_fps * 20
+            switched = False
+            frames_sent = 0
+            total_bytes = 0
+            try:
+                self._send_stream_headers_and_meta(item, actual_idx, total_cnt, pipe_fps, 0)
+                log_event(f"[Turbo LIVE] [{item.get('region','VN')}] {item['author']} ({target_w}x{target_h}, {pipe_fps}fps, video-only)")
+                buf = bytearray()
+                frame_period = 1.0 / float(pipe_fps)
+                t0 = time.monotonic()
+                next_t = t0
+                start_seq = FEED.remote_seq
+                eof_pipe = False
+                while not switched:
+                    if self._check_and_send_remote_switch(start_seq, item["id"]):
+                        switched = True
+                        break
+                    chunk = proc.stdout.read(8192)
+                    if chunk:
+                        buf.extend(chunk)
+                    else:
+                        eof_pipe = True
+                    jpegs = _extract_jpegs_from_buf(buf)
+                    for raw_jpg in jpegs:
+                        if self._check_and_send_remote_switch(start_seq, item["id"]):
+                            switched = True
+                            break
+                        jpg = cap_jpeg_bytes(raw_jpg, max_jpg)
+                        if not jpg:
+                            continue
+                        now = time.monotonic()
+                        if now < next_t:
+                            time.sleep(next_t - now)
+                        elapsed = time.monotonic() - t0
+                        prog_pm = max(0, min(1000, int((elapsed / dur_sec) * 1000.0)))
+                        self.wfile.write(struct.pack("<BBHI", 1, 0, prog_pm, len(jpg)) + jpg)
+                        self.wfile.flush()
+                        frames_sent += 1
+                        total_bytes += len(jpg)
+                        if len(saved_frames) < max_save:
+                            saved_frames.append(jpg)
+                        if frames_sent == 1 or (frames_sent % 6 == 0):
+                            FEED.update_preview(jpg, item["author"], item["title"], f"LIVE-{pipe_fps}fps", pipe_fps, prog_pm)
+                        next_t = max(next_t + frame_period, time.monotonic() + frame_period * 0.65)
+                    if eof_pipe:
+                        break
+                if not switched:
+                    self.wfile.write(struct.pack("<BBHI", 3, 0, 1000, 0))
+                    self.wfile.flush()
+                    avg_b = total_bytes // max(1, frames_sent)
+                    log_event(f"[Turbo XONG] {item['author']} ({frames_sent}f, avg={avg_b}B)")
+                    if 10 <= len(saved_frames) <= max_save:
+                        save_p = pack_path_for(item, rot=rot, fps=target_fps)
+                        save_avm5_pack(save_p, pipe_fps, saved_frames)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            except Exception as e:
+                log_event(f"[Turbo] Loi stream: {e}")
+            finally:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                FEED.clear_now_playing()
+            return
+
+        # Fallback cuoi neu he thong khong co ffmpeg
+        self._stream_video(item, actual_idx=actual_idx, total_cnt=total_cnt,
+                           rot=rot, want_audio=False, fps=target_fps, quality=36)
+
     def _stream_video(self, item: dict, actual_idx: int, total_cnt: int,
                       rot: int, want_audio: bool, fps: int, quality: int,
                       cap=None, media_src: str = ""):
-        target_w, target_h = (240, 135) if rot == 1 else (135, 240)
+        target_w, target_h = (240, 132) if rot == 1 else (134, 238)
         if IS_LOW_CPU:
             fps = min(fps, 10)
         elif FEED.cloud_mode:
@@ -1932,9 +2388,12 @@ class CloudTunnelManager:
 
 def prefetch_startup():
     FEED.get_feed("trending", force=True)
-    first = FEED.get_item(0)
-    if first:
-        download_cached_mp4(first)
+    with FEED.lock:
+        top3 = [dict(it) for it in FEED.items[:3]]
+    if top3:
+        download_cached_mp4(top3[0])
+        for it in top3:
+            enqueue_pack_job(it, rot=0, fps=16)
 
 
 def main():
