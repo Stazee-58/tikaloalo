@@ -48,6 +48,7 @@ PCM_CHUNK_SAMPLES = 1102  # ~100ms @ 11025Hz
 PCM_CHUNK_BYTES = PCM_CHUNK_SAMPLES * 2
 MAX_JPEG_BYTES = 10000    # Gioi han cung cua JPG_BUF_SIZE=10240B tren ESP32
 SMOOTH_MAX_JPEG_BYTES = 6200  # 4:2:0 Q74 (~25ms decode ESP32, giam 40% bang thong, sieu muot!)
+CLOUD_MAX_JPEG_BYTES = 4600   # Render Cloud Free (0.1 vCPU): sieu nhe, 0 giat mang/CPU!
 MP4_CACHE_DIR = os.path.join(tempfile.gettempdir(), "aloalo_tiktok_cache")
 os.makedirs(MP4_CACHE_DIR, exist_ok=True)
 _CACHE_LOCK = threading.Lock()
@@ -148,6 +149,11 @@ _FAST_SHARP_KERNEL = np.array(
     [[0.0, -0.45, 0.0], [-0.45, 2.8, -0.45], [0.0, -0.45, 0.0]], dtype=np.float32
 )
 IS_LOW_CPU = bool((os.environ.get("RENDER") or os.environ.get("LOW_CPU") or "").strip())
+if IS_LOW_CPU:
+    try:
+        cv2.setNumThreads(1)  # Tranh OpenCV tao 4-8 thread tranh nhau 0.1 vCPU tren Render!
+    except Exception:
+        pass
 
 _SF_444 = getattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444", None)
 _SF_422 = getattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_422", None)
@@ -163,6 +169,14 @@ HD_JPEG_LADDER = [
     (_SF_420, 48, "420-Q48"),
     (_SF_420, 38, "420-Q38"),
     (_SF_420, 28, "420-Q28"),
+]
+CLOUD_JPEG_LADDER = [
+    (_SF_420, 64, "420-Q64"),
+    (_SF_420, 54, "420-Q54"),
+    (_SF_420, 44, "420-Q44"),
+    (_SF_420, 34, "420-Q34"),
+    (_SF_420, 26, "420-Q26"),
+    (_SF_420, 20, "420-Q20"),
 ]
 LITE_JPEG_LADDER = [
     (_SF_420, 54, "420-Q54"),
@@ -682,11 +696,8 @@ def crop_and_enhance(frame: np.ndarray, target_w: int, target_h: int,
         crop = frame[y0: y0 + new_h, :]
 
     if IS_LOW_CPU:
-        # Render Free (0.1 vCPU): INTER_LINEAR + loc net 1-pass cuc nhanh (<1.5ms) tranh giat CFS
-        img = cv2.resize(crop, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-        if not sharp_mode:
-            return img
-        return cv2.filter2D(img, -1, _FAST_SHARP_KERNEL)
+        # Render Free (0.1 vCPU): INTER_LINEAR thuan, khong khu khich nhieu -> CPU nhe & JPEG <= 4.6KB!
+        return cv2.resize(crop, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
     interp = cv2.INTER_AREA if (crop.shape[1] > target_w * 1.5) else cv2.INTER_LANCZOS4
     img = cv2.resize(crop, (target_w, target_h), interpolation=interp)
@@ -713,12 +724,18 @@ class AdaptiveJpegEncoder:
 
     def __init__(self, sharp_mode: bool = True, max_bytes: int | None = None):
         self.sharp_mode = sharp_mode
-        self.ladder = HD_JPEG_LADDER if sharp_mode else LITE_JPEG_LADDER
-        if max_bytes is None:
-            self.max_bytes = SMOOTH_MAX_JPEG_BYTES if sharp_mode else 4400
+        is_cloud = bool(FEED.cloud_mode or IS_LOW_CPU)
+        if is_cloud and sharp_mode:
+            self.ladder = CLOUD_JPEG_LADDER
+            cap_default = CLOUD_MAX_JPEG_BYTES
+        elif sharp_mode:
+            self.ladder = HD_JPEG_LADDER
+            cap_default = SMOOTH_MAX_JPEG_BYTES
         else:
-            self.max_bytes = min(int(max_bytes), SMOOTH_MAX_JPEG_BYTES if sharp_mode else 4400)
-        # Bat dau ngay o nac net nhat cua thang 4:2:0 (420-Q74 hoac 420-Q54)
+            self.ladder = LITE_JPEG_LADDER
+            cap_default = 4400
+        self.max_bytes = cap_default if max_bytes is None else min(int(max_bytes), cap_default)
+        # Bat dau ngay o nac dau tien cua thang 4:2:0
         self.level = 0
         self.headroom_streak = 0
         self.last_tag = self.ladder[self.level][2]
@@ -763,7 +780,7 @@ def start_ffmpeg_audio_reader(src_path_or_url: str, stop_evt: threading.Event, a
     if not FFMPEG_EXE:
         return None
     is_local = os.path.exists(src_path_or_url)
-    cmd = [FFMPEG_EXE, "-hide_banner", "-loglevel", "error"]
+    cmd = [FFMPEG_EXE, "-hide_banner", "-loglevel", "error", "-threads", "1"]
     if not is_local:
         cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
     cmd += [
@@ -1240,7 +1257,7 @@ class TikTokHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
-            self._send_json(200, {"ok": True, "cloud": FEED.cloud_mode, "region": "VN"})
+            self._send_json(200, {"ok": True, "cloud": FEED.cloud_mode, "region": "VN", "build": "v3.2-TURBO-SMOOTH"})
             return
 
         if path == "/api/logs":
@@ -1282,7 +1299,8 @@ class TikTokHandler(BaseHTTPRequestHandler):
                 "topic": topic,
                 "m5Online": m5_on,
                 "publicUrl": pub_url,
-                "version": "3.0-WEB-CLOUD-VN-HD",
+                "build": "v3.2-TURBO-SMOOTH",
+                "version": "3.2-TURBO-SMOOTH",
             })
             return
 
@@ -1422,7 +1440,12 @@ class TikTokHandler(BaseHTTPRequestHandler):
                       rot: int, want_audio: bool, fps: int, quality: int,
                       cap=None, media_src: str = ""):
         target_w, target_h = (240, 135) if rot == 1 else (135, 240)
-        fps = min(fps, 12) if (FEED.cloud_mode or IS_LOW_CPU) else min(fps, 15)
+        if IS_LOW_CPU:
+            fps = min(fps, 10)
+        elif FEED.cloud_mode:
+            fps = min(fps, 12)
+        else:
+            fps = min(fps, 15)
         use_audio = bool(want_audio and FFMPEG_EXE)
 
         if cap is None:
@@ -1445,7 +1468,7 @@ class TikTokHandler(BaseHTTPRequestHandler):
         dur_sec = max(1.0, float(item.get("dur") or (total_frames / src_fps if total_frames > 0 else 15.0)))
 
         stop_evt = threading.Event()
-        audio_q = queue.Queue(maxsize=12)
+        audio_q = queue.Queue(maxsize=4 if (FEED.cloud_mode or IS_LOW_CPU) else 10)
         ff_proc = None
         if use_audio:
             ff_proc = start_ffmpeg_audio_reader(media_src, stop_evt, audio_q)
@@ -1493,13 +1516,19 @@ class TikTokHandler(BaseHTTPRequestHandler):
                 f"({target_w}x{target_h}, {fps}fps, {'HD-SMOOTH' if sharp_on else 'LITE'}, audio={int(bool(ff_proc))})"
             )
 
-            # Tai truoc video ke tiep o nen de bam "Next" la chay tuc thi (<0.1s)
+            # Tai truoc video ke tiep o nen (tren Cloud doi 3s de khong tranh CPU voi frame 0-20!)
             try:
                 cur_list = FEED.items
                 cur_pos = next((k for k, v in enumerate(cur_list) if v["id"] == item["id"]), -1)
                 if cur_pos >= 0 and len(cur_list) > 1:
                     nxt = dict(cur_list[(cur_pos + 1) % len(cur_list)])
-                    threading.Thread(target=download_cached_mp4, args=(nxt,), daemon=True).start()
+                    if FEED.cloud_mode or IS_LOW_CPU:
+                        def _delayed_prefetch(target_item, evt):
+                            if not evt.wait(3.0):
+                                download_cached_mp4(target_item)
+                        threading.Thread(target=_delayed_prefetch, args=(nxt, stop_evt), daemon=True).start()
+                    else:
+                        threading.Thread(target=download_cached_mp4, args=(nxt,), daemon=True).start()
             except Exception:
                 pass
 
