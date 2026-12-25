@@ -46,7 +46,8 @@ NTFY_BASE = "https://ntfy.sh"
 AUDIO_RATE = 11025
 PCM_CHUNK_SAMPLES = 1102  # ~100ms @ 11025Hz
 PCM_CHUNK_BYTES = PCM_CHUNK_SAMPLES * 2
-MAX_JPEG_BYTES = 10000    # Nam gon trong JPG_BUF_SIZE=10240B tren ESP32 (toi da do net!)
+MAX_JPEG_BYTES = 10000    # Gioi han cung cua JPG_BUF_SIZE=10240B tren ESP32
+SMOOTH_MAX_JPEG_BYTES = 6200  # 4:2:0 Q74 (~25ms decode ESP32, giam 40% bang thong, sieu muot!)
 MP4_CACHE_DIR = os.path.join(tempfile.gettempdir(), "aloalo_tiktok_cache")
 os.makedirs(MP4_CACHE_DIR, exist_ok=True)
 _CACHE_LOCK = threading.Lock()
@@ -154,20 +155,16 @@ _SF_420 = getattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_420", None)
 _HAS_SF = hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR") and (_SF_444 is not None)
 _HAS_OPT = hasattr(cv2, "IMWRITE_JPEG_OPTIMIZE")
 
-# Thang do net HD tu dong: uu tien 4:4:4 (khong mo mau chu/mat), giam dan neu khung hinh qua phuc tap
+# Thang do net HD sieu muot (4:2:0 0x22): giai ma nhanh gap doi tren ESP32, giam giat lag tren mang 4G/Cloud
 HD_JPEG_LADDER = [
-    (_SF_444, 84, "444-Q84"),
-    (_SF_444, 78, "444-Q78"),
-    (_SF_444, 72, "444-Q72"),
-    (_SF_422, 78, "422-Q78"),
-    (_SF_420, 78, "420-Q78"),
-    (_SF_420, 68, "420-Q68"),
-    (_SF_420, 56, "420-Q56"),
-    (_SF_420, 42, "420-Q42"),
+    (_SF_420, 74, "420-Q74"),
+    (_SF_420, 66, "420-Q66"),
+    (_SF_420, 58, "420-Q58"),
+    (_SF_420, 48, "420-Q48"),
+    (_SF_420, 38, "420-Q38"),
     (_SF_420, 28, "420-Q28"),
 ]
 LITE_JPEG_LADDER = [
-    (_SF_420, 64, "420-Q64"),
     (_SF_420, 54, "420-Q54"),
     (_SF_420, 44, "420-Q44"),
     (_SF_420, 34, "420-Q34"),
@@ -660,7 +657,7 @@ class FeedManager:
     def set_sharp_mode(self, on: bool):
         with self.lock:
             self.sharp_mode = bool(on)
-        log_event(f"[Video] Che do do net: {'SIEU NET HD (4:4:4)' if self.sharp_mode else 'TIEU CHUAN NHE (4:2:0)'}")
+        log_event(f"[Video] Che do do net: {'HD SIEU MUOT (4:2:0)' if self.sharp_mode else 'TIEU CHUAN NHE (4:2:0)'}")
 
     def mark_m5_seen(self):
         with self.lock:
@@ -684,14 +681,17 @@ def crop_and_enhance(frame: np.ndarray, target_w: int, target_h: int,
         y0 = (fh - new_h) // 2
         crop = frame[y0: y0 + new_h, :]
 
+    if IS_LOW_CPU:
+        # Render Free (0.1 vCPU): INTER_LINEAR + loc net 1-pass cuc nhanh (<1.5ms) tranh giat CFS
+        img = cv2.resize(crop, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        if not sharp_mode:
+            return img
+        return cv2.filter2D(img, -1, _FAST_SHARP_KERNEL)
+
     interp = cv2.INTER_AREA if (crop.shape[1] > target_w * 1.5) else cv2.INTER_LANCZOS4
     img = cv2.resize(crop, (target_w, target_h), interpolation=interp)
     if not sharp_mode:
         return img
-
-    if IS_LOW_CPU:
-        # Render Free (0.1 vCPU): loc net 1-pass cuc nhanh (<1ms) van giu hinh sac net
-        return cv2.filter2D(img, -1, _FAST_SHARP_KERNEL)
 
     # Tang do net tren kenh do sang Y (Unsharp Mask + CLAHE nhe) + mau sac tuoi cho IPS M5
     ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
@@ -709,14 +709,17 @@ def crop_and_enhance(frame: np.ndarray, target_w: int, target_h: int,
 
 
 class AdaptiveJpegEncoder:
-    """Ma hoa JPEG toi uu do net (uu tien 4:4:4 + Huffman toi uu) luon <= MAX_JPEG_BYTES."""
+    """Ma hoa JPEG 4:2:0 toi uu sieu muot cho ESP32 TJpgDec, luon <= max_bytes."""
 
-    def __init__(self, sharp_mode: bool = True, max_bytes: int = MAX_JPEG_BYTES):
+    def __init__(self, sharp_mode: bool = True, max_bytes: int | None = None):
         self.sharp_mode = sharp_mode
         self.ladder = HD_JPEG_LADDER if sharp_mode else LITE_JPEG_LADDER
-        self.max_bytes = max_bytes if sharp_mode else min(max_bytes, 6800)
-        # Bat dau o muc 4:4:4 Q78 (~9KB) de 90% khung thanh cong ngay lan encode dau tien
-        self.level = 1 if (sharp_mode and len(self.ladder) > 1) else 0
+        if max_bytes is None:
+            self.max_bytes = SMOOTH_MAX_JPEG_BYTES if sharp_mode else 4400
+        else:
+            self.max_bytes = min(int(max_bytes), SMOOTH_MAX_JPEG_BYTES if sharp_mode else 4400)
+        # Bat dau ngay o nac net nhat cua thang 4:2:0 (420-Q74 hoac 420-Q54)
+        self.level = 0
         self.headroom_streak = 0
         self.last_tag = self.ladder[self.level][2]
 
@@ -745,7 +748,7 @@ class AdaptiveJpegEncoder:
             idx += 1
             self.headroom_streak = 0
 
-        # Neu nhieu khung lien tiep con du dung luong -> tu tang len nac net hon (toi da 4:4:4 Q84)
+        # Neu nhieu khung lien tiep con du dung luong -> tu tang len nac net hon (toi da 420-Q74)
         if len(data) < int(self.max_bytes * 0.80) and self.level > 0:
             self.headroom_streak += 1
             if self.headroom_streak >= 3:
@@ -956,7 +959,7 @@ WEB_REMOTE_HTML = """<!doctype html>
       <div class="logo">♪</div>
       <div>
         <h1>aloalo OS • TikTok Web Dashboard</h1>
-        <div class="sub">Server Việt Nam 100% (VN) • Siêu Nét HD 4:4:4 • Điều khiển & Lướt từ xa</div>
+        <div class="sub">Server Việt Nam 100% (VN) • HD Siêu Mượt • Điều khiển & Lướt từ xa</div>
       </div>
     </div>
     <div class="pills">
@@ -987,7 +990,7 @@ WEB_REMOTE_HTML = """<!doctype html>
           <div class="m5-info">
             <div id="np_author" class="np-author">aloalo TikTok</div>
             <div id="np_title" class="np-title">Chờ M5 kết nối để xem trước trực tiếp khung hình đang chiếu trên đồng hồ M5.</div>
-            <div id="np_meta" class="np-meta">HD 4:4:4 • 11025Hz Audio</div>
+            <div id="np_meta" class="np-meta">HD Siêu Mượt • 11025Hz Audio</div>
           </div>
         </div>
       </div>
@@ -1001,7 +1004,7 @@ WEB_REMOTE_HTML = """<!doctype html>
         <div class="row">
           <button onclick="cmd('prev')">⏮ Trước</button>
           <button onclick="cmd('next')">⏭ Tiếp</button>
-          <button id="btn_sharp" class="cyan" onclick="toggleSharp()">✨ HD 4:4:4: BẬT</button>
+          <button id="btn_sharp" class="cyan" onclick="toggleSharp()">✨ HD Siêu Mượt: BẬT</button>
         </div>
         <div class="row">
           <button onclick="forceSync()">📡 Đồng bộ M5</button>
@@ -1059,13 +1062,13 @@ let previewActive=false;
 function renderSharpBtn(){
   const b=document.getElementById('btn_sharp');
   if(!b)return;
-  b.textContent=sharpOn?'✨ HD 4:4:4: BẬT':'⚡ Tiêu chuẩn nhẹ';
+  b.textContent=sharpOn?'✨ HD Siêu Mượt: BẬT':'⚡ Tiêu chuẩn nhẹ';
   b.className=sharpOn?'cyan':'';
 }
 async function toggleSharp(){
   sharpOn=!sharpOn; renderSharpBtn();
   await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:'sharp',on:sharpOn})});
-  setMsg(sharpOn?'Đã bật Video Siêu nét HD 4:4:4!':'Đã chuyển sang chế độ nhẹ tiết kiệm mạng');
+  setMsg(sharpOn?'Đã bật Video HD Siêu Mượt (4:2:0 Q74)!':'Đã chuyển sang chế độ nhẹ tiết kiệm mạng');
 }
 function renderChips(){
   document.getElementById('chips').innerHTML=TOPICS.map(([k,l])=>
@@ -1388,6 +1391,7 @@ class TikTokHandler(BaseHTTPRequestHandler):
     def _stream_video(self, item: dict, actual_idx: int, total_cnt: int,
                       rot: int, want_audio: bool, fps: int, quality: int):
         target_w, target_h = (240, 135) if rot == 1 else (135, 240)
+        fps = min(fps, 12) if (FEED.cloud_mode or IS_LOW_CPU) else min(fps, 15)
         use_audio = bool(want_audio and FFMPEG_EXE)
         play_url = item["play"]
 
@@ -1400,7 +1404,7 @@ class TikTokHandler(BaseHTTPRequestHandler):
             cap = cv2.VideoCapture(media_src)
         if not cap.isOpened():
             cap.release()
-            print(f"[Stream] Khong mo duoc video: {item['author']}")
+            log_event(f"[Stream] Khong mo duoc video: {item['author']}")
             self._send_json(502, {"ok": False, "err": "Khong mo duoc luong video"})
             return
 
@@ -1415,13 +1419,18 @@ class TikTokHandler(BaseHTTPRequestHandler):
         ff_proc = None
         if use_audio:
             ff_proc = start_ffmpeg_audio_reader(media_src, stop_evt, audio_q)
-            if ff_proc and local_mp4:
-                # Cho chunk PCM dau tien (~30ms) de hinh & tieng khop ngay frame 0!
+            if ff_proc:
+                # Cho chunk PCM dau tien (toi da 0.9s) de hinh & tieng dong bo ngay frame 0!
                 t_wait = time.monotonic()
-                while audio_q.empty() and (time.monotonic() - t_wait < 0.25):
+                while audio_q.empty() and (time.monotonic() - t_wait < 0.9):
                     time.sleep(0.01)
 
         try:
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Cache-Control", "no-store, no-transform")
@@ -1447,11 +1456,11 @@ class TikTokHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
             sharp_on = FEED.sharp_mode
-            clahe = cv2.createCLAHE(clipLimit=1.35, tileGridSize=(4, 4)) if sharp_on else None
-            encoder = AdaptiveJpegEncoder(sharp_mode=sharp_on, max_bytes=MAX_JPEG_BYTES)
+            clahe = cv2.createCLAHE(clipLimit=1.35, tileGridSize=(4, 4)) if (sharp_on and not IS_LOW_CPU) else None
+            encoder = AdaptiveJpegEncoder(sharp_mode=sharp_on)
             log_event(
                 f"[Stream] BAT DAU [{item.get('region','VN')}] {item['author']} "
-                f"({target_w}x{target_h}, {fps}fps, {'HD-444' if sharp_on else 'LITE'}, audio={int(bool(ff_proc))})"
+                f"({target_w}x{target_h}, {fps}fps, {'HD-SMOOTH' if sharp_on else 'LITE'}, audio={int(bool(ff_proc))})"
             )
 
             # Tai truoc video ke tiep o nen de bam "Next" la chay tuc thi (<0.1s)
@@ -1474,7 +1483,7 @@ class TikTokHandler(BaseHTTPRequestHandler):
             start_seq = FEED.remote_seq
             switched_remote = False
 
-            def flush_audio(prog_pm: int, max_chunks: int = 3):
+            def append_audio(out_buf: bytearray, prog_pm: int, max_chunks: int = 2):
                 nonlocal audio_done
                 sent = 0
                 while not audio_done and sent < max_chunks:
@@ -1485,8 +1494,8 @@ class TikTokHandler(BaseHTTPRequestHandler):
                     if chunk is None:
                         audio_done = True
                         break
-                    pkt = struct.pack("<BBHI", 2, 0, prog_pm, len(chunk)) + chunk
-                    self.wfile.write(pkt)
+                    out_buf.extend(struct.pack("<BBHI", 2, 0, prog_pm, len(chunk)))
+                    out_buf.extend(chunk)
                     sent += 1
 
             while True:
@@ -1506,21 +1515,18 @@ class TikTokHandler(BaseHTTPRequestHandler):
                     self.wfile.write(struct.pack("<BBHI", 4, 0, target_idx, 0))
                     self.wfile.flush()
                     switched_remote = True
-                    print(f"[Stream] Web chuyen video -> idx={target_idx}")
+                    log_event(f"[Stream] Web chuyen video -> idx={target_idx}")
                     break
 
                 now = time.monotonic()
-                elapsed = now - t0
-                prog_pm = max(0, min(1000, int((elapsed / dur_sec) * 1000.0)))
-
-                # Uu tien day PCM audio neu co san de khong bao gio khuc khich tieng
-                flush_audio(prog_pm, max_chunks=2)
-
                 if now < next_vid_t:
                     sleep_s = min(0.015, next_vid_t - now)
                     if sleep_s > 0:
                         time.sleep(sleep_s)
                     continue
+
+                elapsed = now - t0
+                prog_pm = max(0, min(1000, int((elapsed / dur_sec) * 1000.0)))
 
                 # Bo qua khung nguon thua de video bam sat thoi gian thuc
                 target_src_idx = int(elapsed * src_fps)
@@ -1534,22 +1540,26 @@ class TikTokHandler(BaseHTTPRequestHandler):
                 if not ok or frame is None:
                     break
 
+                # Gom chung JPEG + toi da 2 chunk PCM vao 1 buffer va flush 1 lan duy nhat moi frame!
+                tick_buf = bytearray()
                 resized = crop_and_enhance(frame, target_w, target_h, clahe=clahe, sharp_mode=sharp_on)
                 jpg = encoder.encode(resized)
                 if jpg:
-                    pkt = struct.pack("<BBHI", 1, 0, prog_pm, len(jpg)) + jpg
-                    self.wfile.write(pkt)
+                    tick_buf.extend(struct.pack("<BBHI", 1, 0, prog_pm, len(jpg)))
+                    tick_buf.extend(jpg)
                     frames_sent += 1
                     total_jpg_bytes += len(jpg)
                     if frames_sent == 1 or (frames_sent % 4 == 0):
                         FEED.update_preview(jpg, item["author"], item["title"], encoder.last_tag, fps, prog_pm)
 
-                flush_audio(prog_pm, max_chunks=1)
-                self.wfile.flush()
+                append_audio(tick_buf, prog_pm, max_chunks=2)
+                if tick_buf:
+                    self.wfile.write(tick_buf)
+                    self.wfile.flush()
 
-                next_vid_t += frame_period
-                if next_vid_t < now - 0.15:
-                    next_vid_t = now + frame_period * 0.5
+                # Nhip monotonic deu dan: khong bao gio ban 2 khung sat nhau 4-14ms sau khi CPU khuc khich!
+                now_after = time.monotonic()
+                next_vid_t = max(next_vid_t + frame_period, now_after + frame_period * 0.72)
 
             if not switched_remote:
                 # Gui EOF packet (type=3)
@@ -1893,7 +1903,7 @@ def main():
             FEED.public_url = cloud_url
 
     log_event("=" * 56)
-    log_event("aloalo OS — TikTok Bridge (VN 100% + SIEU NET HD 4:4:4)")
+    log_event("aloalo OS — TikTok Bridge (VN 100% + HD SIEU MUOT 4:2:0)")
     log_event(f"Che do     : {'CLOUD WEB 24/7' if cloud_mode else 'PC WEB DASHBOARD + TUNNEL'}")
     if cloud_mode:
         log_event(f"Public URL : {cloud_url or '(cho cau hinh PUBLIC_URL / SPACE_HOST)'}")
