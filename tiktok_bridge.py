@@ -1662,8 +1662,8 @@ def publish_tunnel_url(sync_key: str, tunnel_url: str, port: int = DEFAULT_HTTP_
             log_event(f"[CloudSync] Da dong bo {mode_lbl}{'+IP' if cf_ip else ''} len M5 (ntfy/{sync_key})")
         elif r.status_code == 429 and cloud_mode:
             log_event(
-                f"[CloudSync] ntfy.sh tam gioi han IP dung chung (HTTP 429) — "
-                f"tam nghi 10 phut (URL co dinh {tunnel_url} van hoat dong binh thuong)"
+                f"[CloudSync] URL co dinh san sang: {tunnel_url} "
+                f"(tat ntfy do IP Render dung chung)"
             )
         else:
             log_event(f"[CloudSync] Gui ntfy loi HTTP {r.status_code}")
@@ -1689,7 +1689,8 @@ def cloud_sync_loop(sync_key: str, public_url: str, port: int, stop_evt: threadi
             if ok:
                 next_pub_ts = now + 180.0
             elif status_code == 429:
-                next_pub_ts = now + 600.0
+                # Render IP dung chung bi ntfy gioi han -> dung han vong lap de sach log, M5 da co URL co dinh
+                return
             else:
                 next_pub_ts = now + 15.0
         time.sleep(2.0)
